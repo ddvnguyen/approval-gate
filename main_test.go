@@ -22,7 +22,7 @@ func TestMain(m *testing.M) {
 	ownerToken = "test-owner-token"
 	allowDev = false
 	// RULE #1: never use /tmp — keep the test DB in the OS temp dir (GOTMPDIR).
-	dbPath = filepath.Join("/mnt/workspace/tmp", "approval-gate-test.db")
+	dbPath = filepath.Join(os.TempDir(), "approval-gate-test.db")
 	os.Remove(dbPath)
 	var err error
 	db, err = sql.Open("sqlite", dbPath)
