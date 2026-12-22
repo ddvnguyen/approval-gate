@@ -7,10 +7,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -22,7 +22,7 @@ func TestMain(m *testing.M) {
 	ownerToken = "test-owner-token"
 	allowDev = false
 	// RULE #1: never use /tmp — keep the test DB in the OS temp dir (GOTMPDIR).
-	dbPath = filepath.Join(os.TempDir(), "approval-gate-test.db")
+	dbPath = filepath.Join("/mnt/workspace/tmp", "approval-gate-test.db")
 	os.Remove(dbPath)
 	var err error
 	db, err = sql.Open("sqlite", dbPath)
@@ -74,7 +74,7 @@ func TestUserVerificationRequired(t *testing.T) {
 	handleRequestByID(chRR, chReq)
 	// Challenge requires credentials to be registered, so expect 400 if none exist
 	if chRR.Code != 400 {
-		t.Logf("challenge returned %d (expected 400 when no credentials registered)", chRR.Code)
+		t.Fatalf("challenge returned %d (expected 400 when no credentials registered)", chRR.Code)
 	}
 }
 
@@ -98,7 +98,7 @@ func TestSingleUseReplayRejection(t *testing.T) {
 	handleRequestByID(vRR, vReq)
 	// Should fail with missing session
 	if vRR.Code != 400 {
-		t.Logf("verify without session returned %d", vRR.Code)
+		t.Fatalf("verify without session returned %d", vRR.Code)
 	}
 }
 

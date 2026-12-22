@@ -20,9 +20,9 @@ function getBootstrapToken() {
 }
 
 function base64UrlDecode(str) {
-  const base64 = str.replace(/-/g, '+').replace(/_/g, '/');
+  let base64 = str.replace(/-/g, '+').replace(/_/g, '/');
   const pad = base64.length % 4;
-  if (pad) return base64 + '='.repeat(4 - pad);
+  if (pad) base64 += '='.repeat(4 - pad);
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
@@ -45,7 +45,8 @@ async function startRegistration() {
     },
   });
   if (!resp.ok) throw new Error('register/begin failed: ' + resp.status);
-  const opts = await resp.json();
+  const rawOpts = await resp.json();
+  const opts = rawOpts.publicKey || rawOpts;
   const sessionId = resp.headers.get('X-Session-ID');
   if (!sessionId) throw new Error('no session ID');
 
@@ -94,7 +95,8 @@ async function startRegistration() {
 async function startLogin() {
   const resp = await fetch(API.loginBegin, { method: 'POST' });
   if (!resp.ok) throw new Error('login/begin failed: ' + resp.status);
-  const opts = await resp.json();
+  const rawOpts = await resp.json();
+  const opts = rawOpts.publicKey || rawOpts;
   const sessionId = resp.headers.get('X-Session-ID');
   if (!sessionId) throw new Error('no session ID');
 
@@ -138,15 +140,47 @@ async function startLogin() {
   return result;
 }
 
-async function approveRequest(requestId, challenge) {
-  const headers = { 'Content-Type': 'application/json' };
-  if (ownerSessionToken) {
-    headers['X-Owner-Session'] = ownerSessionToken;
-  }
+async function approveRequest(requestId) {
+  const chResp = await fetch(API.challenge(requestId), {
+    method: 'POST',
+    headers: ownerSessionToken ? { 'X-Owner-Session': ownerSessionToken } : {},
+  });
+  if (!chResp.ok) throw new Error('challenge failed: ' + chResp.status);
+  const rawCh = await chResp.json();
+  const chOpts = rawCh.publicKey || rawCh;
+  const sessionId = chResp.headers.get('X-Session-ID');
+  if (!sessionId) throw new Error('no session ID');
+
+  const publicKey = {
+    challenge: base64UrlDecode(chOpts.challenge),
+    timeout: chOpts.timeout || 60000,
+    userVerification: chOpts.userVerification || 'required',
+    rpId: chOpts.rpId,
+    allowCredentials: (chOpts.allowCredentials || []).map(c => ({
+      type: c.type,
+      id: base64UrlDecode(c.id),
+    })),
+  };
+
+  const credential = await navigator.credentials.get({ publicKey });
+  const assertionResponse = {
+    id: credential.id,
+    rawId: base64UrlEncode(credential.rawId),
+    type: credential.type,
+    response: {
+      authenticatorData: base64UrlEncode(credential.response.authenticatorData),
+      clientDataJSON: base64UrlEncode(credential.response.clientDataJSON),
+      signature: base64UrlEncode(credential.response.signature),
+      userHandle: credential.response.userHandle ? base64UrlEncode(credential.response.userHandle) : null,
+    },
+  };
+
+  const headers = { 'Content-Type': 'application/json', 'X-Session-ID': sessionId };
+  if (ownerSessionToken) headers['X-Owner-Session'] = ownerSessionToken;
   const resp = await fetch(API.verify(requestId), {
     method: 'POST',
     headers,
-    body: JSON.stringify({ challenge }),
+    body: JSON.stringify(assertionResponse),
   });
   if (!resp.ok) throw new Error('verify failed: ' + resp.status);
   return await resp.json();
