@@ -3,14 +3,38 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+
+	_ "modernc.org/sqlite"
 )
+
+func TestMain(m *testing.M) {
+	agentToken = "test-agent-token"
+	ownerToken = "test-owner-token"
+	allowDev = false
+	dbPath = "/tmp/approval-gate-test.db"
+	os.Remove(dbPath)
+	var err error
+	db, err = sql.Open("sqlite", dbPath)
+	if err != nil {
+		panic(err)
+	}
+	if err := migrate(db); err != nil {
+		panic(err)
+	}
+	code := m.Run()
+	db.Close()
+	os.Remove(dbPath)
+	os.Exit(code)
+}
 
 func TestChallengeBinding(t *testing.T) {
 	reqID, agentID, host, scope := "r1", "a1", "example.com", "read"
@@ -23,18 +47,15 @@ func TestChallengeBinding(t *testing.T) {
 	if got != want {
 		t.Fatalf("challenge mismatch: got %s want %s", got, want)
 	}
-	// ensure base64url (no + / =)
 	if strings.ContainsAny(got, "+/=") {
 		t.Fatalf("not base64url: %s", got)
 	}
 }
 
 func TestUserVerificationRequired(t *testing.T) {
-	// set agent token empty (dev mode) for test
-	agentToken = ""
-	ownerToken = ""
 	body := `{"agentId":"a","targetHost":"h","scope":"s","ttl":60}`
 	req := httptest.NewRequest(http.MethodPost, "/api/requests", bytes.NewBufferString(body))
+	req.Header.Set("Authorization", "Bearer test-agent-token")
 	rr := httptest.NewRecorder()
 	handleRequests(rr, req)
 	if rr.Code != 201 {
@@ -45,8 +66,8 @@ func TestUserVerificationRequired(t *testing.T) {
 	}
 	json.Unmarshal(rr.Body.Bytes(), &cr)
 
-	// challenge
 	chReq := httptest.NewRequest(http.MethodPost, "/api/requests/"+cr.RequestID+"/challenge", nil)
+	chReq.Header.Set("X-Owner-Session", "test-owner-token")
 	chRR := httptest.NewRecorder()
 	handleRequestByID(chRR, chReq)
 	if chRR.Code != 200 {
@@ -62,10 +83,9 @@ func TestUserVerificationRequired(t *testing.T) {
 }
 
 func TestSingleUseReplayRejection(t *testing.T) {
-	agentToken = ""
-	ownerToken = ""
 	body := `{"agentId":"a","targetHost":"h","scope":"s","ttl":60}`
 	req := httptest.NewRequest(http.MethodPost, "/api/requests", bytes.NewBufferString(body))
+	req.Header.Set("Authorization", "Bearer test-agent-token")
 	rr := httptest.NewRecorder()
 	handleRequests(rr, req)
 	var cr struct {
@@ -74,21 +94,25 @@ func TestSingleUseReplayRejection(t *testing.T) {
 	json.Unmarshal(rr.Body.Bytes(), &cr)
 	rid := cr.RequestID
 
-	// challenge
 	chReq := httptest.NewRequest(http.MethodPost, "/api/requests/"+rid+"/challenge", nil)
-	httptest.NewRecorder()
-	handleRequestByID(httptest.NewRecorder(), chReq)
+	chReq.Header.Set("X-Owner-Session", "test-owner-token")
+	chRR := httptest.NewRecorder()
+	handleRequestByID(chRR, chReq)
+	var ch struct {
+		Challenge string `json:"challenge"`
+	}
+	json.Unmarshal(chRR.Body.Bytes(), &ch)
 
-	// first verify
-	vReq := httptest.NewRequest(http.MethodPost, "/api/requests/"+rid+"/verify", bytes.NewBufferString(`{}`))
+	vReq := httptest.NewRequest(http.MethodPost, "/api/requests/"+rid+"/verify", bytes.NewBufferString(`{"challenge":"`+ch.Challenge+`"}`))
+	vReq.Header.Set("X-Owner-Session", "test-owner-token")
 	vRR := httptest.NewRecorder()
 	handleRequestByID(vRR, vReq)
 	if vRR.Code != 200 {
 		t.Fatalf("first verify: %d %s", vRR.Code, vRR.Body.String())
 	}
 
-	// replay verify -> 409
 	vReq2 := httptest.NewRequest(http.MethodPost, "/api/requests/"+rid+"/verify", bytes.NewBufferString(`{}`))
+	vReq2.Header.Set("X-Owner-Session", "test-owner-token")
 	vRR2 := httptest.NewRecorder()
 	handleRequestByID(vRR2, vReq2)
 	if vRR2.Code != 409 {
@@ -97,8 +121,8 @@ func TestSingleUseReplayRejection(t *testing.T) {
 }
 
 func TestPushPayloadUnder2KB(t *testing.T) {
-	ownerToken = ""
 	req := httptest.NewRequest(http.MethodPost, "/api/test-push", nil)
+	req.Header.Set("X-Owner-Session", "test-owner-token")
 	rr := httptest.NewRecorder()
 	handleTestPush(rr, req)
 	if rr.Code != 200 {
