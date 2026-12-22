@@ -16,3 +16,4 @@ approval-gate
 # Env
 .env
 *.env
+.gomodcache/
