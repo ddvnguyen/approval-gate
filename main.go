@@ -1,22 +1,26 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/SherClockHolmes/webpush-go"
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/google/uuid"
+	_ "modernc.org/sqlite"
 )
 
 type Request struct {
@@ -32,19 +36,6 @@ type Request struct {
 	Verified   bool      `json:"verified"`
 }
 
-type Challenge struct {
-	RequestID string
-	Value     string
-	ExpiresAt time.Time
-	Used      bool
-}
-
-type PushSub struct {
-	Endpoint string
-	P256dh   string
-	Auth     string
-}
-
 var (
 	listenAddr = getenv("LISTEN_ADDR", ":8080")
 	rpID       = getenv("RP_ID", "approve.ddvnguyen.com")
@@ -53,12 +44,16 @@ var (
 	vapidPriv  = getenv("VAPID_PRIVATE_KEY", "")
 	agentToken = getenv("AGENT_BEARER_TOKEN", "")
 	ownerToken = getenv("OWNER_SESSION_TOKEN", "")
-	wn         *webauthn.WebAuthn
+	dbPath     = getenv("DB_PATH", "/opt/approval-gate/approval-gate.db")
+	bootstrap  = getenv("BOOTSTRAP_TOKEN", "")
+	allowDev   = getenv("ALLOW_DEV_AUTH", "") == "1"
 
+	wn        *webauthn.WebAuthn
+	db        *sql.DB
 	mu        sync.Mutex
-	requests  = map[string]*Request{}
-	challenges= map[string]*Challenge{}
-	subs      = []PushSub{}
+	regSess   map[string]*webauthn.SessionData
+	loginSess map[string]*webauthn.SessionData
+	sessMu    sync.Mutex
 )
 
 func getenv(k, def string) string {
@@ -68,7 +63,14 @@ func getenv(k, def string) string {
 	return def
 }
 
+func failClosed() bool { return !allowDev }
+
 func main() {
+	if failClosed() {
+		if agentToken == "" || ownerToken == "" {
+			log.Fatal("AGENT_BEARER_TOKEN and OWNER_SESSION_TOKEN are required in production mode (set ALLOW_DEV_AUTH=1 for dev)")
+		}
+	}
 	var err error
 	wn, err = webauthn.New(&webauthn.Config{
 		RPDisplayName: "Approval Gate",
@@ -78,18 +80,45 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	db, err = sql.Open("sqlite", dbPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+	if err := migrate(db); err != nil {
+		log.Fatal(err)
+	}
+
+	regSess = make(map[string]*webauthn.SessionData)
+	loginSess = make(map[string]*webauthn.SessionData)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/requests", handleRequests)
 	mux.HandleFunc("/api/requests/", handleRequestByID)
 	mux.HandleFunc("/api/test-push", handleTestPush)
+	mux.HandleFunc("/api/push/subscribe", handlePushSubscribe)
+	mux.HandleFunc("/api/webauthn/register/begin", handleRegBegin)
+	mux.HandleFunc("/api/webauthn/register/finish", handleRegFinish)
+	mux.HandleFunc("/api/webauthn/login/begin", handleLoginBegin)
+	mux.HandleFunc("/api/webauthn/login/finish", handleLoginFinish)
 	mux.Handle("/public/", http.StripPrefix("/public/", http.FileServer(http.Dir("public"))))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, "public/index.html")
 	})
 
+	srv := &http.Server{Addr: listenAddr, Handler: jsonMiddleware(mux)}
+
+	c := make(chan os.Signal, 1)
+	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-c
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		srv.Shutdown(ctx)
+	}()
+
 	log.Printf("listening on %s (rpID=%s)", listenAddr, rpID)
-	log.Fatal(http.ListenAndServe(listenAddr, jsonMiddleware(mux)))
+	log.Fatal(srv.ListenAndServe())
 }
 
 func jsonMiddleware(next http.Handler) http.Handler {
@@ -99,16 +128,56 @@ func jsonMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+func migrate(db *sql.DB) error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS requests (
+			id TEXT PRIMARY KEY, agent_id TEXT, target_host TEXT, scope TEXT,
+			ttl INTEGER, nonce TEXT, status TEXT, created_at TEXT, expires_at TEXT, verified INTEGER)`,
+		`CREATE TABLE IF NOT EXISTS challenges (
+			request_id TEXT PRIMARY KEY, value TEXT, expires_at TEXT, used INTEGER)`,
+		`CREATE TABLE IF NOT EXISTS push_subs (
+			endpoint TEXT PRIMARY KEY, p256dh TEXT, auth TEXT)`,
+		`CREATE TABLE IF NOT EXISTS credentials (
+			id TEXT PRIMARY KEY, user_id TEXT, credential_id TEXT, public_key TEXT, sign_count INTEGER)`,
+		`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)`,
+	}
+	for _, s := range stmts {
+		if _, err := db.Exec(s); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func auditLog(fields map[string]any) {
 	b, _ := json.Marshal(fields)
 	fmt.Printf("{\"service\":\"approval-gate\",\"level\":\"info\",%s}\n", string(b[1:len(b)-1]))
 }
 
-// Payload-bound challenge computation (exported for tests).
+// ComputeChallenge exported for tests.
 func ComputeChallenge(requestID, agentID, targetHost, scope string, ttl int, nonce string) string {
 	h := sha256.New()
 	fmt.Fprintf(h, "%s|%s|%s|%s|%d|%s", requestID, agentID, targetHost, scope, ttl, nonce)
 	return base64.RawURLEncoding.EncodeToString(h.Sum(nil))
+}
+
+func authAgent(r *http.Request) bool {
+	auth := r.Header.Get("Authorization")
+	if !strings.HasPrefix(auth, "Bearer ") {
+		return false
+	}
+	tok := strings.TrimPrefix(auth, "Bearer ")
+	if agentToken != "" {
+		return tok == agentToken
+	}
+	return allowDev
+}
+
+func authOwner(r *http.Request) bool {
+	if ownerToken != "" {
+		return r.Header.Get("X-Owner-Session") == ownerToken
+	}
+	return allowDev
 }
 
 func handleRequests(w http.ResponseWriter, r *http.Request) {
@@ -116,13 +185,9 @@ func handleRequests(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"method not allowed"}`, 405)
 		return
 	}
-	auth := r.Header.Get("Authorization")
-	if !strings.HasPrefix(auth, "Bearer ") || strings.TrimPrefix(auth, "Bearer ") != agentToken {
-		// allow if no token configured (dev mode)
-		if agentToken != "" {
-			http.Error(w, `{"error":"unauthorized"}`, 401)
-			return
-		}
+	if !authAgent(r) {
+		http.Error(w, `{"error":"unauthorized"}`, 401)
+		return
 	}
 	var body struct {
 		AgentID    string `json:"agentId"`
@@ -145,14 +210,19 @@ func handleRequests(w http.ResponseWriter, r *http.Request) {
 		Status: "pending", CreatedAt: time.Now(),
 		ExpiresAt: time.Now().Add(time.Duration(body.TTL) * time.Second),
 	}
-	mu.Lock()
-	requests[id] = req
-	mu.Unlock()
+	_, err := db.Exec(`INSERT INTO requests (id,agent_id,target_host,scope,ttl,nonce,status,created_at,expires_at,verified) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		id, body.AgentID, body.TargetHost, body.Scope, body.TTL, nonce, "pending",
+		req.CreatedAt.Format(time.RFC3339), req.ExpiresAt.Format(time.RFC3339), 0)
+	if err != nil {
+		http.Error(w, `{"error":"db error"}`, 500)
+		return
+	}
 	auditLog(map[string]any{
 		"request_id": id, "agent_id": body.AgentID, "target_host": body.TargetHost,
 		"scope": body.Scope, "ttl": body.TTL, "verified": false,
 		"timestamp": time.Now().UTC().Format(time.RFC3339),
 	})
+	go sendPushForRequest(id)
 	w.WriteHeader(201)
 	json.NewEncoder(w).Encode(map[string]string{"requestId": id})
 }
@@ -164,154 +234,139 @@ func handleRequestByID(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"not found"}`, 404)
 		return
 	}
-	id := parts[0]
-	if len(parts) < 2 {
-		// GET request status
-		mu.Lock()
-		req, ok := requests[id]
-		mu.Unlock()
-		if !ok {
-			http.Error(w, `{"error":"not found"}`, 404)
-			return
-		}
-		json.NewEncoder(w).Encode(req)
+	requestID := parts[0]
+	action := ""
+	if len(parts) > 1 {
+		action = parts[1]
+	}
+
+	var req Request
+	var createdStr, expiresStr string
+	err := db.QueryRow(`SELECT id,agent_id,target_host,scope,ttl,nonce,status,created_at,expires_at,verified FROM requests WHERE id=?`, requestID).
+		Scan(&req.ID, &req.AgentID, &req.TargetHost, &req.Scope, &req.TTL, &req.Nonce, &req.Status,
+			&createdStr, &expiresStr, &req.Verified)
+	if err != nil {
+		http.Error(w, `{"error":"not found"}`, 404)
 		return
 	}
-	switch parts[1] {
+	req.CreatedAt, _ = time.Parse(time.RFC3339, createdStr)
+	req.ExpiresAt, _ = time.Parse(time.RFC3339, expiresStr)
+
+	switch action {
 	case "challenge":
-		handleChallenge(w, r, id)
+		handleChallenge(w, r, &req)
 	case "verify":
-		handleVerify(w, r, id)
+		handleVerify(w, r, &req)
 	default:
 		http.Error(w, `{"error":"not found"}`, 404)
 	}
 }
 
-func handleChallenge(w http.ResponseWriter, r *http.Request, requestID string) {
+func handleChallenge(w http.ResponseWriter, r *http.Request, req *Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, `{"error":"method not allowed"}`, 405)
 		return
 	}
-	// owner session required (simplified: header or query)
-	if ownerToken != "" && r.Header.Get("X-Owner-Session") != ownerToken {
+	if !authOwner(r) {
 		http.Error(w, `{"error":"unauthorized"}`, 401)
 		return
 	}
-	mu.Lock()
-	req, ok := requests[requestID]
-	mu.Unlock()
-	if !ok {
-		http.Error(w, `{"error":"not found"}`, 404)
+	if req.Status != "pending" {
+		http.Error(w, `{"error":"request not pending"}`, 409)
 		return
 	}
-	// single-use: reject if an unused challenge already exists and not expired? We allow new challenge only if none pending.
-	mu.Lock()
-	if c, ok := challenges[requestID]; ok && !c.Used && time.Now().Before(c.ExpiresAt) {
-		mu.Unlock()
-		http.Error(w, `{"error":"challenge already pending"}`, 409)
+	if time.Now().After(req.ExpiresAt) {
+		http.Error(w, `{"error":"request expired"}`, 410)
 		return
 	}
-	mu.Unlock()
-
-	nonce := uuid.NewString()
-	challenge := ComputeChallenge(requestID, req.AgentID, req.TargetHost, req.Scope, req.TTL, nonce)
-	ch := &Challenge{RequestID: requestID, Value: challenge, ExpiresAt: time.Now().Add(5 * time.Minute)}
-	mu.Lock()
-	challenges[requestID] = ch
-	mu.Unlock()
-
-	// WebAuthn challenge creation would bind this challenge; here we return payload-bound challenge.
-	w.WriteHeader(200)
+	challenge := ComputeChallenge(req.ID, req.AgentID, req.TargetHost, req.Scope, req.TTL, req.Nonce)
+	db.Exec(`DELETE FROM challenges WHERE request_id=?`, req.ID)
+	db.Exec(`INSERT INTO challenges (request_id,value,expires_at,used) VALUES (?,?,?,0)`,
+		req.ID, challenge, time.Now().Add(5*time.Minute).Format(time.RFC3339))
 	json.NewEncoder(w).Encode(map[string]any{
 		"challenge":        challenge,
-		"rpID":             rpID,
 		"userVerification": "required",
-		"expiresIn":        300,
 	})
 }
 
-func handleVerify(w http.ResponseWriter, r *http.Request, requestID string) {
+func handleVerify(w http.ResponseWriter, r *http.Request, req *Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, `{"error":"method not allowed"}`, 405)
 		return
 	}
-	if ownerToken != "" && r.Header.Get("X-Owner-Session") != ownerToken {
+	if !authOwner(r) {
 		http.Error(w, `{"error":"unauthorized"}`, 401)
+		return
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if req.Status != "pending" {
+		http.Error(w, `{"error":"already verified"}`, 409)
 		return
 	}
 	var body struct {
 		Challenge string `json:"challenge"`
 	}
-	json.NewDecoder(r.Body).Decode(&body)
-
-	mu.Lock()
-	ch, ok := challenges[requestID]
-	req, rok := requests[requestID]
-	mu.Unlock()
-	if !ok || !rok {
-		http.Error(w, `{"error":"not found"}`, 404)
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, `{"error":"bad request"}`, 400)
 		return
 	}
-	// single-use replay rejection
-	if ch.Used {
+	if body.Challenge == "" {
+		http.Error(w, `{"error":"challenge required"}`, 400)
+		return
+	}
+	var storedChallenge, expiresAt string
+	var used int
+	err := db.QueryRow(`SELECT value,expires_at,used FROM challenges WHERE request_id=?`, req.ID).
+		Scan(&storedChallenge, &expiresAt, &used)
+	if err != nil {
+		http.Error(w, `{"error":"no challenge"}`, 409)
+		return
+	}
+	if used == 1 {
 		http.Error(w, `{"error":"challenge already used"}`, 409)
 		return
 	}
-	if time.Now().After(ch.ExpiresAt) {
+	expTime, _ := time.Parse(time.RFC3339, expiresAt)
+	if time.Now().After(expTime) {
 		http.Error(w, `{"error":"challenge expired"}`, 410)
 		return
 	}
-	if body.Challenge != "" && body.Challenge != ch.Value {
-		http.Error(w, `{"error":"challenge mismatch"}`, 400)
+	if body.Challenge != storedChallenge {
+		http.Error(w, `{"error":"challenge mismatch"}`, 403)
 		return
 	}
-	// mark used
-	mu.Lock()
-	ch.Used = true
-	req.Status = "approved"
-	req.Verified = true
-	mu.Unlock()
-
+	db.Exec(`UPDATE challenges SET used=1 WHERE request_id=?`, req.ID)
+	db.Exec(`UPDATE requests SET status='approved',verified=1 WHERE id=?`, req.ID)
 	auditLog(map[string]any{
-		"request_id": requestID, "agent_id": req.AgentID, "target_host": req.TargetHost,
+		"request_id": req.ID, "agent_id": req.AgentID, "target_host": req.TargetHost,
 		"scope": req.Scope, "ttl": req.TTL, "verified": true,
-		"approved_by_device": "owner-phone", "timestamp": time.Now().UTC().Format(time.RFC3339),
+		"approved_by_device": "owner-phone",
+		"timestamp":          time.Now().UTC().Format(time.RFC3339),
 	})
-	// send push (best effort)
-	go sendPush(requestID)
-	w.WriteHeader(200)
-	json.NewEncoder(w).Encode(map[string]any{"verified": true})
+	json.NewEncoder(w).Encode(map[string]string{"status": "approved"})
 }
 
-func sendPush(requestID string) {
-	payload := map[string]string{"requestId": requestID, "type": "approval"}
-	b, _ := json.Marshal(payload)
-	if len(b) >= 2048 {
-		auditLog(map[string]any{"event": "push-skipped", "reason": "payload-too-large", "bytes": len(b)})
+func handlePushSubscribe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, `{"error":"method not allowed"}`, 405)
 		return
 	}
-	if vapidPub == "" || vapidPriv == "" {
+	var body struct {
+		Endpoint string `json:"endpoint"`
+		Keys     struct {
+			P256dh string `json:"p256dh"`
+			Auth   string `json:"auth"`
+		} `json:"keys"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, `{"error":"bad request"}`, 400)
 		return
 	}
-	mu.Lock()
-	subsCopy := append([]PushSub{}, subs...)
-	mu.Unlock()
-	for _, s := range subsCopy {
-		sub := &webpush.Subscription{
-			Endpoint: s.Endpoint,
-			Keys: webpush.Keys{P256dh: s.P256dh, Auth: s.Auth},
-		}
-		resp, err := webpush.SendNotification(b, sub, &webpush.Options{
-			VAPIDPublicKey:  vapidPub,
-			VAPIDPrivateKey: vapidPriv,
-			TTL:             30,
-		})
-		if err != nil {
-			auditLog(map[string]any{"event": "push-error", "error": err.Error()})
-			continue
-		}
-		resp.Body.Close()
-	}
+	db.Exec(`INSERT OR REPLACE INTO push_subs (endpoint,p256dh,auth) VALUES (?,?,?)`,
+		body.Endpoint, body.Keys.P256dh, body.Keys.Auth)
+	w.WriteHeader(201)
+	json.NewEncoder(w).Encode(map[string]string{"status": "subscribed"})
 }
 
 func handleTestPush(w http.ResponseWriter, r *http.Request) {
@@ -319,7 +374,7 @@ func handleTestPush(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"method not allowed"}`, 405)
 		return
 	}
-	if ownerToken != "" && r.Header.Get("X-Owner-Session") != ownerToken {
+	if !authOwner(r) {
 		http.Error(w, `{"error":"unauthorized"}`, 401)
 		return
 	}
@@ -329,12 +384,247 @@ func handleTestPush(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"payload too large"}`, 400)
 		return
 	}
-	auditLog(map[string]any{"event": "test-push", "payload_bytes": len(b)})
+	sent := sendPushToAll(b)
+	auditLog(map[string]any{"event": "test-push", "payload_bytes": len(b), "sent": sent})
 	w.WriteHeader(200)
-	json.NewEncoder(w).Encode(map[string]any{"sent": true, "payloadBytes": len(b)})
+	json.NewEncoder(w).Encode(map[string]any{"sent": sent > 0, "payloadBytes": len(b), "delivered": sent})
 }
 
-// expose webauthn types for tests
+func sendPushForRequest(requestID string) {
+	payload := map[string]string{"requestId": requestID, "type": "approval"}
+	b, _ := json.Marshal(payload)
+	if len(b) >= 2048 {
+		auditLog(map[string]any{"event": "push-skipped", "reason": "payload-too-large", "bytes": len(b)})
+		return
+	}
+	sendPushToAll(b)
+}
+
+func sendPushToAll(b []byte) int {
+	if vapidPub == "" || vapidPriv == "" {
+		return 0
+	}
+	rows, err := db.Query(`SELECT endpoint,p256dh,auth FROM push_subs`)
+	if err != nil {
+		return 0
+	}
+	defer rows.Close()
+	sent := 0
+	for rows.Next() {
+		var ep, p256, auth string
+		rows.Scan(&ep, &p256, &auth)
+		sub := &webpush.Subscription{Endpoint: ep, Keys: webpush.Keys{P256dh: p256, Auth: auth}}
+		resp, err := webpush.SendNotification(b, sub, &webpush.Options{
+			VAPIDPublicKey:  vapidPub,
+			VAPIDPrivateKey: vapidPriv,
+			TTL:             30,
+		})
+	if err != nil {
+			auditLog(map[string]any{"event": "push-error", "error": err.Error()})
+			continue
+		}
+		resp.Body.Close()
+		sent++
+	}
+	return sent
+}
+
+// ---- WebAuthn ----
+
+func getOwnerUser() (*waUser, error) {
+	user := &waUser{ID: []byte("owner"), Name: "owner", DisplayName: "Owner"}
+	rows, err := db.Query(`SELECT credential_id,public_key,sign_count FROM credentials WHERE user_id='owner'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var credID, pubKey string
+		var signCount int
+		if err := rows.Scan(&credID, &pubKey, &signCount); err == nil {
+			credBytes, _ := base64.RawURLEncoding.DecodeString(credID)
+			pubBytes, _ := base64.RawURLEncoding.DecodeString(pubKey)
+			user.Credentials = append(user.Credentials, webauthn.Credential{
+				ID:        credBytes,
+				PublicKey: pubBytes,
+				Flags:     webauthn.CredentialFlags{UserPresent: true},
+			})
+		}
+	}
+	return user, nil
+}
+
+func handleRegBegin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, `{"error":"method not allowed"}`, 405)
+		return
+	}
+	if !authOwner(r) && !validBootstrap(r) {
+		http.Error(w, `{"error":"unauthorized"}`, 401)
+		return
+	}
+	user, err := getOwnerUser()
+	if err != nil {
+		http.Error(w, `{"error":err.Error()}`, 500)
+		return
+	}
+	opts, session, err := wn.BeginRegistration(user,
+		webauthn.WithResidentKeyRequirement(protocol.ResidentKeyRequirementRequired),
+		webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
+			UserVerification: protocol.VerificationRequired,
+			ResidentKey:      protocol.ResidentKeyRequirementRequired,
+		}),
+	)
+	if err != nil {
+		http.Error(w, `{"error":err.Error()}`, 500)
+		return
+	}
+	sessID := uuid.NewString()
+	sessMu.Lock()
+	regSess[sessID] = session
+	sessMu.Unlock()
+	w.Header().Set("X-Session-ID", sessID)
+	json.NewEncoder(w).Encode(opts)
+}
+
+func handleRegFinish(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, `{"error":"method not allowed"}`, 405)
+		return
+	}
+	sessID := r.Header.Get("X-Session-ID")
+	if sessID == "" {
+		http.Error(w, `{"error":"missing session"}`, 400)
+		return
+	}
+	sessMu.Lock()
+	session, ok := regSess[sessID]
+	if ok {
+		delete(regSess, sessID)
+	}
+	sessMu.Unlock()
+	if !ok {
+		http.Error(w, `{"error":"invalid session"}`, 400)
+		return
+	}
+	user, err := getOwnerUser()
+	if err != nil {
+		http.Error(w, `{"error":err.Error()}`, 500)
+		return
+	}
+	credential, err := wn.FinishRegistration(user, *session, r)
+	if err != nil {
+		http.Error(w, `{"error":err.Error()}`, 400)
+		return
+	}
+	credID := base64.RawURLEncoding.EncodeToString(credential.ID)
+	pubKey := base64.RawURLEncoding.EncodeToString(credential.PublicKey)
+	db.Exec(`INSERT INTO credentials (id,user_id,credential_id,public_key,sign_count) VALUES (?,?,?,?,?)`,
+		uuid.NewString(), "owner", credID, pubKey, credential.Authenticator.SignCount)
+	auditLog(map[string]any{"event": "passkey-registered", "timestamp": time.Now().UTC().Format(time.RFC3339)})
+	w.WriteHeader(200)
+	json.NewEncoder(w).Encode(map[string]string{"status": "registered"})
+}
+
+func handleLoginBegin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, `{"error":"method not allowed"}`, 405)
+		return
+	}
+	user, err := getOwnerUser()
+	if err != nil {
+		http.Error(w, `{"error":err.Error()}`, 500)
+		return
+	}
+	if len(user.Credentials) == 0 {
+		http.Error(w, `{"error":"no credentials registered"}`, 400)
+		return
+	}
+	opts, session, err := wn.BeginLogin(user)
+	if err != nil {
+		http.Error(w, `{"error":err.Error()}`, 500)
+		return
+	}
+	sessID := uuid.NewString()
+	sessMu.Lock()
+	loginSess[sessID] = session
+	sessMu.Unlock()
+	w.Header().Set("X-Session-ID", sessID)
+	json.NewEncoder(w).Encode(opts)
+}
+
+func handleLoginFinish(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, `{"error":"method not allowed"}`, 405)
+		return
+	}
+	sessID := r.Header.Get("X-Session-ID")
+	if sessID == "" {
+		http.Error(w, `{"error":"missing session"}`, 400)
+		return
+	}
+	sessMu.Lock()
+	session, ok := loginSess[sessID]
+	if ok {
+		delete(loginSess, sessID)
+	}
+	sessMu.Unlock()
+	if !ok {
+		http.Error(w, `{"error":"invalid session"}`, 400)
+		return
+	}
+	user, err := getOwnerUser()
+	if err != nil {
+		http.Error(w, `{"error":err.Error()}`, 500)
+		return
+	}
+	credential, err := wn.FinishLogin(user, *session, r)
+	if err != nil {
+		http.Error(w, `{"error":err.Error()}`, 400)
+		return
+	}
+	credID := base64.RawURLEncoding.EncodeToString(credential.ID)
+	db.Exec(`UPDATE credentials SET sign_count=? WHERE credential_id=?`, credential.Authenticator.SignCount, credID)
+	auditLog(map[string]any{"event": "passkey-login", "timestamp": time.Now().UTC().Format(time.RFC3339)})
+	w.WriteHeader(200)
+	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+}
+
+func validBootstrap(r *http.Request) bool {
+	if bootstrap == "" {
+		return false
+	}
+	tok := r.Header.Get("X-Bootstrap-Token")
+	if tok != bootstrap {
+		return false
+	}
+	var v string
+	db.QueryRow(`SELECT value FROM meta WHERE key='bootstrap_used'`).Scan(&v)
+	if v == "1" {
+		return false
+	}
+	db.Exec(`INSERT OR REPLACE INTO meta (key,value) VALUES ('bootstrap_used','1')`)
+	return true
+}
+
+type waUser struct {
+	ID          []byte
+	Name        string
+	DisplayName string
+	Credentials []webauthn.Credential
+}
+
+func (u *waUser) WebAuthnID() []byte                         { return u.ID }
+func (u *waUser) WebAuthnName() string                       { return u.Name }
+func (u *waUser) WebAuthnDisplayName() string                { return u.DisplayName }
+func (u *waUser) WebAuthnCredentials() []webauthn.Credential { return u.Credentials }
+func (u *waUser) WebAuthnIcon() string                       { return "" }
+
+// expose types for tests
 var _ = protocol.PublicKeyCredentialRequestOptions{}
 var _ = webpush.GenerateVAPIDKeys
-var _ = hex.EncodeToString
+
+
+func debugTest() {
+	println("handleRequestByID called")
+}
