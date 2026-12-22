@@ -63,7 +63,7 @@ const sessionTTL = 5 * time.Minute
 // ---- Globals ----
 
 var (
-	listenAddr = getenv("LISTEN_ADDR", ":8080")
+	listenAddr = getenv("LISTEN_ADDR", ":8090")
 	rpID       = getenv("RP_ID", "approve.ddvnguyen.com")
 	rpOrigin   = getenv("RP_ORIGIN", "https://approve.ddvnguyen.com")
 	vapidPub   = getenv("VAPID_PUBLIC_KEY", "")

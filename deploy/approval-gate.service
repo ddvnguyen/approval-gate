@@ -4,7 +4,7 @@ After=network.target
 
 [Service]
 Type=simple
-User=root
+User=approvalgate
 WorkingDirectory=/opt/approval-gate
 ExecStart=/opt/approval-gate/approval-gate
 Restart=on-failure
