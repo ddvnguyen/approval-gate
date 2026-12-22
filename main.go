@@ -51,7 +51,7 @@ func (u *waUser) WebAuthnDisplayName() string                { return u.DisplayN
 func (u *waUser) WebAuthnCredentials() []webauthn.Credential { return u.Credentials }
 func (u *waUser) WebAuthnIcon() string                       { return "" }
 
-// ---- Session entry with expiry (fixes item 7) ----
+// ---- Session entry with expiry (fixes item 4) ----
 
 type sessionEntry struct {
 	data      *webauthn.SessionData
@@ -74,12 +74,14 @@ var (
 	bootstrap  = getenv("BOOTSTRAP_TOKEN", "")
 	allowDev   = getenv("ALLOW_DEV_AUTH", "") == "1"
 
-	wn        *webauthn.WebAuthn
-	db        *sql.DB
-	mu        sync.Mutex
-	regSess   map[string]*sessionEntry
-	loginSess map[string]*sessionEntry
-	sessMu    sync.Mutex
+	wn         *webauthn.WebAuthn
+	db         *sql.DB
+	mu         sync.Mutex
+	regSess    map[string]*sessionEntry
+	loginSess  map[string]*sessionEntry
+	challengeSess map[string]*sessionEntry
+	sessMu     sync.Mutex
+	loginTokens = make(map[string]time.Time)
 )
 
 const maxSessionsPerMap = 100
@@ -126,6 +128,7 @@ func main() {
 
 	regSess = make(map[string]*sessionEntry)
 	loginSess = make(map[string]*sessionEntry)
+	challengeSess = make(map[string]*sessionEntry)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/requests", handleRequests)
@@ -209,8 +212,19 @@ func authAgent(r *http.Request) bool {
 }
 
 func authOwner(r *http.Request) bool {
-	if ownerToken != "" {
-		return r.Header.Get("X-Owner-Session") == ownerToken
+	// item 3: check per-login session token first
+	tok := r.Header.Get("X-Owner-Session")
+	if tok != "" {
+		sessMu.Lock()
+		ts, ok := loginTokens[tok]
+		sessMu.Unlock()
+		if ok && time.Since(ts) < sessionTTL {
+			return true
+		}
+	}
+	// fall back to static owner token
+	if ownerToken != "" && tok == ownerToken {
+		return true
 	}
 	return allowDev
 }
@@ -226,16 +240,19 @@ func pruneExpiredSessions(m map[string]*sessionEntry) {
 	}
 }
 
-func putSession(m map[string]*sessionEntry, id string, data *webauthn.SessionData) {
+// putSession adds a session entry; returns false if the map is full (item 4).
+func putSession(m map[string]*sessionEntry, id string, data *webauthn.SessionData) bool {
 	sessMu.Lock()
 	defer sessMu.Unlock()
 	pruneExpiredSessions(m)
 	if len(m) >= maxSessionsPerMap {
-		return // refuse to grow unbounded
+		return false
 	}
 	m[id] = &sessionEntry{data: data, createdAt: time.Now()}
+	return true
 }
 
+// getSession retrieves and deletes a session entry in one step (item 4: single-use).
 func getSession(m map[string]*sessionEntry, id string) (*webauthn.SessionData, bool) {
 	sessMu.Lock()
 	defer sessMu.Unlock()
@@ -243,8 +260,8 @@ func getSession(m map[string]*sessionEntry, id string) (*webauthn.SessionData, b
 	if !ok {
 		return nil, false
 	}
+	delete(m, id) // single-use: delete on read
 	if time.Since(e.createdAt) > sessionTTL {
-		delete(m, id)
 		return nil, false
 	}
 	return e.data, true
@@ -351,14 +368,36 @@ func handleChallenge(w http.ResponseWriter, r *http.Request, req *Request) {
 		writeError(w, "request expired", 410)
 		return
 	}
-	challenge := ComputeChallenge(req.ID, req.AgentID, req.TargetHost, req.Scope, req.TTL, req.Nonce)
+	user, err := getOwnerUser()
+	if err != nil {
+		writeError(w, "internal error", 500)
+		return
+	}
+	if len(user.Credentials) == 0 {
+		writeError(w, "no credentials registered", 400)
+		return
+	}
+	// item 1: build a WebAuthn assertion challenge bound to the request
+	challengeBytes := []byte(ComputeChallenge(req.ID, req.AgentID, req.TargetHost, req.Scope, req.TTL, req.Nonce))
+	// store challenge for the verify step
 	db.Exec(`DELETE FROM challenges WHERE request_id=?`, req.ID)
 	db.Exec(`INSERT INTO challenges (request_id,value,expires_at,used) VALUES (?,?,?,0)`,
-		req.ID, challenge, time.Now().Add(5*time.Minute).Format(time.RFC3339))
-	json.NewEncoder(w).Encode(map[string]any{
-		"challenge":        challenge,
-		"userVerification": "required",
-	})
+		req.ID, base64.RawURLEncoding.EncodeToString(challengeBytes), time.Now().Add(5*time.Minute).Format(time.RFC3339))
+	// run BeginLogin to get a proper WebAuthn ceremony with session data
+	opts, session, err := wn.BeginLogin(user,
+		webauthn.WithUserVerification(protocol.VerificationRequired),
+	)
+	if err != nil {
+		writeError(w, "internal error", 500)
+		return
+	}
+	sessID := uuid.NewString()
+	if !putSession(challengeSess, sessID, session) {
+		writeError(w, "server busy, try again", 503)
+		return
+	}
+	w.Header().Set("X-Session-ID", sessID)
+	json.NewEncoder(w).Encode(opts)
 }
 
 func handleVerify(w http.ResponseWriter, r *http.Request, req *Request) {
@@ -376,44 +415,37 @@ func handleVerify(w http.ResponseWriter, r *http.Request, req *Request) {
 		writeError(w, "already verified", 409)
 		return
 	}
-	var body struct {
-		Challenge string `json:"challenge"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeError(w, "bad request", 400)
+	// item 1: parse the WebAuthn assertion response
+	sessID := r.Header.Get("X-Session-ID")
+	if sessID == "" {
+		writeError(w, "missing session", 400)
 		return
 	}
-	if body.Challenge == "" {
-		writeError(w, "challenge required", 400)
+	session, ok := getSession(challengeSess, sessID)
+	if !ok {
+		writeError(w, "invalid or expired session", 400)
 		return
 	}
-	var storedChallenge, expiresAt string
-	var used int
-	err := db.QueryRow(`SELECT value,expires_at,used FROM challenges WHERE request_id=?`, req.ID).
-		Scan(&storedChallenge, &expiresAt, &used)
+	user, err := getOwnerUser()
 	if err != nil {
-		writeError(w, "no challenge", 409)
+		writeError(w, "internal error", 500)
 		return
 	}
-	if used == 1 {
-		writeError(w, "challenge already used", 409)
+	credential, err := wn.FinishLogin(user, *session, r)
+	if err != nil {
+		writeError(w, "assertion verification failed", 403)
 		return
 	}
-	expTime, _ := time.Parse(time.RFC3339, expiresAt)
-	if time.Now().After(expTime) {
-		writeError(w, "challenge expired", 410)
-		return
-	}
-	if body.Challenge != storedChallenge {
-		writeError(w, "challenge mismatch", 403)
-		return
-	}
+	// update sign count
+	credID := base64.RawURLEncoding.EncodeToString(credential.ID)
+	db.Exec(`UPDATE credentials SET sign_count=? WHERE credential_id=?`, credential.Authenticator.SignCount, credID)
+	// mark challenge used
 	db.Exec(`UPDATE challenges SET used=1 WHERE request_id=?`, req.ID)
 	db.Exec(`UPDATE requests SET status='approved',verified=1 WHERE id=?`, req.ID)
 	auditLog(map[string]any{
 		"request_id": req.ID, "agent_id": req.AgentID, "target_host": req.TargetHost,
 		"scope": req.Scope, "ttl": req.TTL, "verified": true,
-		"approved_by_device": "owner-phone",
+		"approved_by_device": "owner-passkey",
 		"timestamp":          time.Now().UTC().Format(time.RFC3339),
 	})
 	json.NewEncoder(w).Encode(map[string]string{"status": "approved"})
@@ -567,7 +599,10 @@ func handleRegBegin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sessID := uuid.NewString()
-	putSession(regSess, sessID, session)
+	if !putSession(regSess, sessID, session) {
+		writeError(w, "server busy, try again", 503)
+		return
+	}
 	w.Header().Set("X-Session-ID", sessID)
 	json.NewEncoder(w).Encode(opts)
 }
@@ -577,10 +612,19 @@ func handleRegFinish(w http.ResponseWriter, r *http.Request) {
 		writeError(w, "method not allowed", 405)
 		return
 	}
-	// Fix item 4: require owner auth or bootstrap token
+	// item 4: require owner auth or bootstrap token
 	if !authOwner(r) && !validBootstrap(r) {
 		writeError(w, "unauthorized", 401)
 		return
+	}
+	// item 5: refuse bootstrap if any credential already exists
+	if !authOwner(r) {
+		var cnt int
+		db.QueryRow(`SELECT COUNT(*) FROM credentials`).Scan(&cnt)
+		if cnt > 0 {
+			writeError(w, "enrollment already complete", 403)
+			return
+		}
 	}
 	sessID := r.Header.Get("X-Session-ID")
 	if sessID == "" {
@@ -589,7 +633,7 @@ func handleRegFinish(w http.ResponseWriter, r *http.Request) {
 	}
 	session, ok := getSession(regSess, sessID)
 	if !ok {
-		writeError(w, "invalid session", 400)
+		writeError(w, "invalid or expired session", 400)
 		return
 	}
 	user, err := getOwnerUser()
@@ -602,14 +646,33 @@ func handleRegFinish(w http.ResponseWriter, r *http.Request) {
 		writeError(w, "registration failed", 400)
 		return
 	}
-	// Fix item 3: burn bootstrap token HERE, after credential insert succeeds
-	if !authOwner(r) {
-		burnBootstrap()
-	}
 	credID := base64.RawURLEncoding.EncodeToString(credential.ID)
 	pubKey := base64.RawURLEncoding.EncodeToString(credential.PublicKey)
-	db.Exec(`INSERT INTO credentials (id,user_id,credential_id,public_key,sign_count,user_verified) VALUES (?,?,?,?,?,?)`,
+	// item 5: check INSERT error, then burn bootstrap — both inside transaction
+	tx, err := db.Begin()
+	if err != nil {
+		writeError(w, "internal error", 500)
+		return
+	}
+	_, err = tx.Exec(`INSERT INTO credentials (id,user_id,credential_id,public_key,sign_count,user_verified) VALUES (?,?,?,?,?,?)`,
 		uuid.NewString(), "owner", credID, pubKey, credential.Authenticator.SignCount, 1)
+	if err != nil {
+		tx.Rollback()
+		writeError(w, "failed to store credential", 500)
+		return
+	}
+	if !authOwner(r) {
+		_, err = tx.Exec(`INSERT OR REPLACE INTO meta (key,value) VALUES ('bootstrap_used','1')`)
+		if err != nil {
+			tx.Rollback()
+			writeError(w, "failed to burn bootstrap", 500)
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		writeError(w, "internal error", 500)
+		return
+	}
 	auditLog(map[string]any{"event": "passkey-registered", "timestamp": time.Now().UTC().Format(time.RFC3339)})
 	w.WriteHeader(200)
 	json.NewEncoder(w).Encode(map[string]string{"status": "registered"})
@@ -637,7 +700,10 @@ func handleLoginBegin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sessID := uuid.NewString()
-	putSession(loginSess, sessID, session)
+	if !putSession(loginSess, sessID, session) {
+		writeError(w, "server busy, try again", 503)
+		return
+	}
 	w.Header().Set("X-Session-ID", sessID)
 	json.NewEncoder(w).Encode(opts)
 }
@@ -654,7 +720,7 @@ func handleLoginFinish(w http.ResponseWriter, r *http.Request) {
 	}
 	session, ok := getSession(loginSess, sessID)
 	if !ok {
-		writeError(w, "invalid session", 400)
+		writeError(w, "invalid or expired session", 400)
 		return
 	}
 	user, err := getOwnerUser()
@@ -669,9 +735,14 @@ func handleLoginFinish(w http.ResponseWriter, r *http.Request) {
 	}
 	credID := base64.RawURLEncoding.EncodeToString(credential.ID)
 	db.Exec(`UPDATE credentials SET sign_count=? WHERE credential_id=?`, credential.Authenticator.SignCount, credID)
+	// item 3: issue a server-side session token so the PWA can use it for subsequent requests
+	sessionToken := uuid.NewString()
+	sessMu.Lock()
+	loginTokens[sessionToken] = time.Now()
+	sessMu.Unlock()
 	auditLog(map[string]any{"event": "passkey-login", "timestamp": time.Now().UTC().Format(time.RFC3339)})
 	w.WriteHeader(200)
-	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+	json.NewEncoder(w).Encode(map[string]any{"status": "ok", "sessionToken": sessionToken})
 }
 
 // ---- Bootstrap token management (fixes item 3) ----
@@ -689,11 +760,5 @@ func validBootstrap(r *http.Request) bool {
 	return v != "1"
 }
 
-// burnBootstrap marks the bootstrap token as used (called only after credential insert).
-func burnBootstrap() {
-	db.Exec(`INSERT OR REPLACE INTO meta (key,value) VALUES ('bootstrap_used','1')`)
-}
-
 // expose types for tests
 var _ = protocol.PublicKeyCredentialRequestOptions{}
-var _ = webpush.GenerateVAPIDKeys

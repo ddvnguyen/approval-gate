@@ -39,8 +39,10 @@ function base64UrlEncode(buffer) {
 async function startRegistration() {
   const resp = await fetch(API.registerBegin, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ bootstrap: bootstrapToken }),
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Bootstrap-Token': bootstrapToken,
+    },
   });
   if (!resp.ok) throw new Error('register/begin failed: ' + resp.status);
   const opts = await resp.json();
@@ -68,7 +70,7 @@ async function startRegistration() {
   const credential = await navigator.credentials.create({ publicKey });
   const attestationResponse = {
     id: credential.id,
-    rawId: base64UrlEncode(credential.getRawClientData ? credential.response.clientDataJSON : credential.response.clientDataJSON),
+    rawId: base64UrlEncode(credential.rawId),
     type: credential.type,
     response: {
       attestationObject: base64UrlEncode(credential.response.attestationObject),
@@ -110,7 +112,7 @@ async function startLogin() {
   const credential = await navigator.credentials.get({ publicKey });
   const assertionResponse = {
     id: credential.id,
-    rawId: base64UrlEncode(credential.response.clientDataJSON),
+    rawId: base64UrlEncode(credential.rawId),
     type: credential.type,
     response: {
       authenticatorData: base64UrlEncode(credential.response.authenticatorData),

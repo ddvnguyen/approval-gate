@@ -17,13 +17,15 @@ if [ ! -f "$DB_PATH" ]; then
   exit 1
 fi
 
-# Use SQLite backup API for safe hot backup
-if command -v sqlite3 &> /dev/null; then
-  sqlite3 "$DB_PATH" ".backup '$BACKUP_FILE'"
-else
-  # Fallback: direct copy (service should be stopped for consistency)
-  cp "$DB_PATH" "$BACKUP_FILE"
+# Require sqlite3 for safe hot backup
+if ! command -v sqlite3 &> /dev/null; then
+  echo "ERROR: sqlite3 is required for safe database backup" >&2
+  echo "Install sqlite3 and try again" >&2
+  exit 1
 fi
+
+# Use SQLite backup API for safe hot backup
+sqlite3 "$DB_PATH" ".backup '$BACKUP_FILE'"
 
 echo "Backup created: $BACKUP_FILE"
 ls -lh "$BACKUP_FILE"
