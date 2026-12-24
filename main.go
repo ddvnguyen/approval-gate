@@ -218,8 +218,12 @@ func authOwner(r *http.Request) bool {
 	if tok != "" {
 		sessMu.Lock()
 		ts, ok := loginTokens[tok]
+		if ok && time.Since(ts) >= sessionTTL {
+			delete(loginTokens, tok)
+			ok = false
+		}
 		sessMu.Unlock()
-		if ok && time.Since(ts) < sessionTTL {
+		if ok {
 			return true
 		}
 	}
@@ -228,6 +232,47 @@ func authOwner(r *http.Request) bool {
 		return true
 	}
 	return allowDev
+}
+
+// authOwnerSession checks only a per-login passkey session token (no static token).
+// Used for enrollment after the first credential exists, so a static token holder
+// cannot enroll their own passkey.
+func authOwnerSession(r *http.Request) bool {
+	tok := r.Header.Get("X-Owner-Session")
+	if tok == "" {
+		return false
+	}
+	sessMu.Lock()
+	ts, ok := loginTokens[tok]
+	if ok && time.Since(ts) >= sessionTTL {
+		delete(loginTokens, tok)
+		ok = false
+	}
+	sessMu.Unlock()
+	if !ok {
+		return false
+	}
+	pruneLoginTokens()
+	return true
+}
+
+func pruneLoginTokens() {
+	sessMu.Lock()
+	defer sessMu.Unlock()
+	now := time.Now()
+	for k, ts := range loginTokens {
+		if now.Sub(ts) >= sessionTTL {
+			delete(loginTokens, k)
+		}
+	}
+	if len(loginTokens) > maxSessionsPerMap {
+		for k := range loginTokens {
+			if len(loginTokens) <= maxSessionsPerMap {
+				break
+			}
+			delete(loginTokens, k)
+		}
+	}
 }
 
 // ---- Session helpers (fixes item 7: expiry + size cap) ----
@@ -635,7 +680,17 @@ func handleRegBegin(w http.ResponseWriter, r *http.Request) {
 	}
 	// Fix item 3: do NOT burn bootstrap token here — only validate it.
 	// The token is burned in handleRegFinish after credential insert.
-	if !authOwner(r) && !validBootstrap(r) {
+	// After the first credential exists, a static owner token alone cannot enroll;
+	// require a passkey login session or a fresh bootstrap token.
+	var credCount int
+	db.QueryRow(`SELECT COUNT(*) FROM credentials`).Scan(&credCount)
+	var allowed bool
+	if credCount > 0 {
+		allowed = authOwnerSession(r) || validBootstrap(r)
+	} else {
+		allowed = authOwner(r) || validBootstrap(r)
+	}
+	if !allowed {
 		writeError(w, "unauthorized", 401)
 		return
 	}
@@ -669,19 +724,19 @@ func handleRegFinish(w http.ResponseWriter, r *http.Request) {
 		writeError(w, "method not allowed", 405)
 		return
 	}
-	// item 4: require owner auth or bootstrap token
-	if !authOwner(r) && !validBootstrap(r) {
+	// item 4: require owner auth or bootstrap token; after first credential,
+	// static owner token alone cannot enroll (needs passkey session/bootstrap).
+	var credCount int
+	db.QueryRow(`SELECT COUNT(*) FROM credentials`).Scan(&credCount)
+	var allowed bool
+	if credCount > 0 {
+		allowed = authOwnerSession(r) || validBootstrap(r)
+	} else {
+		allowed = authOwner(r) || validBootstrap(r)
+	}
+	if !allowed {
 		writeError(w, "unauthorized", 401)
 		return
-	}
-	// item 5: refuse bootstrap if any credential already exists
-	if !authOwner(r) {
-		var cnt int
-		db.QueryRow(`SELECT COUNT(*) FROM credentials`).Scan(&cnt)
-		if cnt > 0 {
-			writeError(w, "enrollment already complete", 403)
-			return
-		}
 	}
 	sessID := r.Header.Get("X-Session-ID")
 	if sessID == "" {
@@ -711,6 +766,23 @@ func handleRegFinish(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, "internal error", 500)
 		return
+	}
+	// atomic bootstrap check + TOCTOU guard inside the transaction
+	if !authOwner(r) {
+		var bu string
+		tx.QueryRow(`SELECT value FROM meta WHERE key='bootstrap_used'`).Scan(&bu)
+		if bu == "1" {
+			tx.Rollback()
+			writeError(w, "bootstrap already used", 403)
+			return
+		}
+		var cnt int
+		tx.QueryRow(`SELECT COUNT(*) FROM credentials`).Scan(&cnt)
+		if cnt > 0 {
+			tx.Rollback()
+			writeError(w, "enrollment already complete", 403)
+			return
+		}
 	}
 	_, err = tx.Exec(`INSERT INTO credentials (id,user_id,credential_id,public_key,sign_count,user_verified) VALUES (?,?,?,?,?,?)`,
 		uuid.NewString(), "owner", credID, pubKey, credential.Authenticator.SignCount, 1)
@@ -796,6 +868,7 @@ func handleLoginFinish(w http.ResponseWriter, r *http.Request) {
 	db.Exec(`UPDATE credentials SET sign_count=? WHERE credential_id=?`, credential.Authenticator.SignCount, credID)
 	// item 3: issue a server-side session token so the PWA can use it for subsequent requests
 	sessionToken := uuid.NewString()
+	pruneLoginTokens()
 	sessMu.Lock()
 	loginTokens[sessionToken] = time.Now()
 	sessMu.Unlock()
