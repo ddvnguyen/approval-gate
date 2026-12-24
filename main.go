@@ -142,7 +142,14 @@ func main() {
 	mux.HandleFunc("/api/webauthn/login/finish", handleLoginFinish)
 	mux.Handle("/public/", http.StripPrefix("/public/", http.FileServer(http.Dir("public"))))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFile(w, r, "public/index.html")
+		b, err := os.ReadFile("public/index.html")
+		if err != nil {
+			http.Error(w, "not found", 404)
+			return
+		}
+		html := strings.ReplaceAll(string(b), "{{VAPID_PUBLIC_KEY}}", vapidPub)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Write([]byte(html))
 	})
 
 	srv := &http.Server{Addr: listenAddr, Handler: jsonMiddleware(mux)}
@@ -162,7 +169,9 @@ func main() {
 
 func jsonMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Content-Type", "application/json")
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -177,13 +186,20 @@ func migrate(db *sql.DB) error {
 		`CREATE TABLE IF NOT EXISTS push_subs (
 			endpoint TEXT PRIMARY KEY, p256dh TEXT, auth TEXT)`,
 		`CREATE TABLE IF NOT EXISTS credentials (
-			id TEXT PRIMARY KEY, user_id TEXT, credential_id TEXT, public_key TEXT, sign_count INTEGER, user_verified INTEGER DEFAULT 1)`,
+			id TEXT PRIMARY KEY, user_id TEXT, credential_id TEXT, public_key TEXT, sign_count INTEGER, user_verified INTEGER DEFAULT 1, backup_eligible INTEGER DEFAULT 0, backup_state INTEGER DEFAULT 0)`,
 		`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)`,
 	}
 	for _, s := range stmts {
 		if _, err := db.Exec(s); err != nil {
 			return err
 		}
+	}
+	// Migrate older schemas: add backup flags columns (ignore duplicate-column errors).
+	for _, alt := range []string{
+		`ALTER TABLE credentials ADD COLUMN backup_eligible INTEGER DEFAULT 0`,
+		`ALTER TABLE credentials ADD COLUMN backup_state INTEGER DEFAULT 0`,
+	} {
+		db.Exec(alt)
 	}
 	return nil
 }
@@ -387,6 +403,15 @@ func handleRequestByID(w http.ResponseWriter, r *http.Request) {
 	req.CreatedAt, _ = time.Parse(time.RFC3339, createdStr)
 	req.ExpiresAt, _ = time.Parse(time.RFC3339, expiresStr)
 
+	if r.Method == http.MethodGet && action == "" {
+		if !authOwner(r) {
+			writeError(w, "unauthorized", 401)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(req)
+		return
+	}
 	switch action {
 	case "challenge":
 		handleChallenge(w, r, &req)
@@ -644,7 +669,7 @@ func sendPushToAll(b []byte) int {
 
 func getOwnerUser() (*waUser, error) {
 	user := &waUser{ID: []byte("owner"), Name: "owner", DisplayName: "Owner"}
-	rows, err := db.Query(`SELECT credential_id,public_key,sign_count,user_verified FROM credentials WHERE user_id='owner'`)
+	rows, err := db.Query(`SELECT credential_id,public_key,sign_count,user_verified,backup_eligible,backup_state FROM credentials WHERE user_id='owner'`)
 	if err != nil {
 		return nil, err
 	}
@@ -653,16 +678,18 @@ func getOwnerUser() (*waUser, error) {
 		var credID, pubKey string
 		var signCount int
 		var userVerified int
-		if err := rows.Scan(&credID, &pubKey, &signCount, &userVerified); err == nil {
+		var backupEligible, backupState int
+		if err := rows.Scan(&credID, &pubKey, &signCount, &userVerified, &backupEligible, &backupState); err == nil {
 			credBytes, _ := base64.RawURLEncoding.DecodeString(credID)
 			pubBytes, _ := base64.RawURLEncoding.DecodeString(pubKey)
-			// Fix item 2: include UserVerified flag from DB, SignCount in Authenticator
 			user.Credentials = append(user.Credentials, webauthn.Credential{
 				ID:        credBytes,
 				PublicKey: pubBytes,
 				Flags: webauthn.CredentialFlags{
-					UserPresent:  true,
-					UserVerified: userVerified == 1,
+					UserPresent:    true,
+					UserVerified:   userVerified == 1,
+					BackupEligible: backupEligible == 1,
+					BackupState:    backupState == 1,
 				},
 				Authenticator: webauthn.Authenticator{
 					SignCount: uint32(signCount),
@@ -767,15 +794,11 @@ func handleRegFinish(w http.ResponseWriter, r *http.Request) {
 		writeError(w, "internal error", 500)
 		return
 	}
-	// atomic bootstrap check + TOCTOU guard inside the transaction
-	if !authOwner(r) {
-		var bu string
-		tx.QueryRow(`SELECT value FROM meta WHERE key='bootstrap_used'`).Scan(&bu)
-		if bu == "1" {
-			tx.Rollback()
-			writeError(w, "bootstrap already used", 403)
-			return
-		}
+	// atomic bootstrap check + TOCTOU guard inside the transaction.
+	// Skip the in-transaction count check only for a passkey login session;
+	// static-token and bootstrap paths re-check to close the first-enrollment race.
+	isPasskeySession := authOwnerSession(r)
+	if !isPasskeySession {
 		var cnt int
 		tx.QueryRow(`SELECT COUNT(*) FROM credentials`).Scan(&cnt)
 		if cnt > 0 {
@@ -784,8 +807,25 @@ func handleRegFinish(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	_, err = tx.Exec(`INSERT INTO credentials (id,user_id,credential_id,public_key,sign_count,user_verified) VALUES (?,?,?,?,?,?)`,
-		uuid.NewString(), "owner", credID, pubKey, credential.Authenticator.SignCount, 1)
+	if !authOwner(r) {
+		var bu string
+		tx.QueryRow(`SELECT value FROM meta WHERE key='bootstrap_used'`).Scan(&bu)
+		if bu == "1" {
+			tx.Rollback()
+			writeError(w, "bootstrap already used", 403)
+			return
+		}
+	}
+	be := 0
+	if credential.Flags.BackupEligible {
+		be = 1
+	}
+	bs := 0
+	if credential.Flags.BackupState {
+		bs = 1
+	}
+	_, err = tx.Exec(`INSERT INTO credentials (id,user_id,credential_id,public_key,sign_count,user_verified,backup_eligible,backup_state) VALUES (?,?,?,?,?,?,?,?)`,
+		uuid.NewString(), "owner", credID, pubKey, credential.Authenticator.SignCount, 1, be, bs)
 	if err != nil {
 		tx.Rollback()
 		writeError(w, "failed to store credential", 500)
@@ -865,7 +905,15 @@ func handleLoginFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	credID := base64.RawURLEncoding.EncodeToString(credential.ID)
-	db.Exec(`UPDATE credentials SET sign_count=? WHERE credential_id=?`, credential.Authenticator.SignCount, credID)
+	be := 0
+	if credential.Flags.BackupEligible {
+		be = 1
+	}
+	bs := 0
+	if credential.Flags.BackupState {
+		bs = 1
+	}
+	db.Exec(`UPDATE credentials SET sign_count=?,backup_eligible=?,backup_state=? WHERE credential_id=?`, credential.Authenticator.SignCount, be, bs, credID)
 	// item 3: issue a server-side session token so the PWA can use it for subsequent requests
 	sessionToken := uuid.NewString()
 	pruneLoginTokens()
