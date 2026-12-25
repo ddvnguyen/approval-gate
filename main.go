@@ -199,13 +199,19 @@ func migrate(db *sql.DB) error {
 			return err
 		}
 	}
-	// Migrate older schemas: add backup flags columns (ignore duplicate-column errors).
+	// Migrate older schemas: add vault/backup columns (ignore duplicate-column errors).
 	for _, alt := range []string{
 		`ALTER TABLE credentials ADD COLUMN backup_eligible INTEGER DEFAULT 0`,
 		`ALTER TABLE credentials ADD COLUMN backup_state INTEGER DEFAULT 0`,
+		`ALTER TABLE requests ADD COLUMN vault_proposal_id TEXT`,
+		`ALTER TABLE requests ADD COLUMN vault_status TEXT`,
 	} {
 		db.Exec(alt)
 	}
+	// Vault credential values are in-memory only; after a restart the values
+	// for still-pending proposals are gone, so mark them errored instead of
+	// leaving agents waiting on a sync that can no longer complete.
+	db.Exec(`UPDATE requests SET vault_status='error' WHERE vault_status='pending'`)
 	return nil
 }
 
