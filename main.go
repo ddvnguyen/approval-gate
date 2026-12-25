@@ -23,6 +23,8 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// ---- Types ----
+
 type Request struct {
 	ID         string    `json:"requestId"`
 	AgentID    string    `json:"agentId"`
@@ -36,8 +38,33 @@ type Request struct {
 	Verified   bool      `json:"verified"`
 }
 
+type waUser struct {
+	ID          []byte
+	Name        string
+	DisplayName string
+	Credentials []webauthn.Credential
+}
+
+func (u *waUser) WebAuthnID() []byte                         { return u.ID }
+func (u *waUser) WebAuthnName() string                       { return u.Name }
+func (u *waUser) WebAuthnDisplayName() string                { return u.DisplayName }
+func (u *waUser) WebAuthnCredentials() []webauthn.Credential { return u.Credentials }
+func (u *waUser) WebAuthnIcon() string                       { return "" }
+
+// ---- Session entry with expiry (fixes item 4) ----
+
+type sessionEntry struct {
+	data      *webauthn.SessionData
+	createdAt time.Time
+	requestID string
+}
+
+const sessionTTL = 5 * time.Minute
+
+// ---- Globals ----
+
 var (
-	listenAddr = getenv("LISTEN_ADDR", ":8080")
+	listenAddr = getenv("LISTEN_ADDR", ":8090")
 	rpID       = getenv("RP_ID", "approve.ddvnguyen.com")
 	rpOrigin   = getenv("RP_ORIGIN", "https://approve.ddvnguyen.com")
 	vapidPub   = getenv("VAPID_PUBLIC_KEY", "")
@@ -48,13 +75,17 @@ var (
 	bootstrap  = getenv("BOOTSTRAP_TOKEN", "")
 	allowDev   = getenv("ALLOW_DEV_AUTH", "") == "1"
 
-	wn        *webauthn.WebAuthn
-	db        *sql.DB
-	mu        sync.Mutex
-	regSess   map[string]*webauthn.SessionData
-	loginSess map[string]*webauthn.SessionData
-	sessMu    sync.Mutex
+	wn            *webauthn.WebAuthn
+	db            *sql.DB
+	mu            sync.Mutex
+	regSess       map[string]*sessionEntry
+	loginSess     map[string]*sessionEntry
+	challengeSess map[string]*sessionEntry
+	sessMu        sync.Mutex
+	loginTokens   = make(map[string]time.Time)
 )
+
+const maxSessionsPerMap = 100
 
 func getenv(k, def string) string {
 	if v := os.Getenv(k); v != "" {
@@ -64,6 +95,13 @@ func getenv(k, def string) string {
 }
 
 func failClosed() bool { return !allowDev }
+
+// writeError writes a JSON error response (fixes item 6).
+func writeError(w http.ResponseWriter, msg string, code int) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
 
 func main() {
 	if failClosed() {
@@ -89,8 +127,9 @@ func main() {
 		log.Fatal(err)
 	}
 
-	regSess = make(map[string]*webauthn.SessionData)
-	loginSess = make(map[string]*webauthn.SessionData)
+	regSess = make(map[string]*sessionEntry)
+	loginSess = make(map[string]*sessionEntry)
+	challengeSess = make(map[string]*sessionEntry)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/requests", handleRequests)
@@ -102,8 +141,20 @@ func main() {
 	mux.HandleFunc("/api/webauthn/login/begin", handleLoginBegin)
 	mux.HandleFunc("/api/webauthn/login/finish", handleLoginFinish)
 	mux.Handle("/public/", http.StripPrefix("/public/", http.FileServer(http.Dir("public"))))
+	// Service workers register from the root scope; serve sw.js at /sw.js as
+	// well so registration from the page succeeds.
+	mux.HandleFunc("/sw.js", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, "public/sw.js")
+	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFile(w, r, "public/index.html")
+		b, err := os.ReadFile("public/index.html")
+		if err != nil {
+			http.Error(w, "not found", 404)
+			return
+		}
+		html := strings.ReplaceAll(string(b), "{{VAPID_PUBLIC_KEY}}", vapidPub)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Write([]byte(html))
 	})
 
 	srv := &http.Server{Addr: listenAddr, Handler: jsonMiddleware(mux)}
@@ -123,7 +174,9 @@ func main() {
 
 func jsonMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Content-Type", "application/json")
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -138,13 +191,20 @@ func migrate(db *sql.DB) error {
 		`CREATE TABLE IF NOT EXISTS push_subs (
 			endpoint TEXT PRIMARY KEY, p256dh TEXT, auth TEXT)`,
 		`CREATE TABLE IF NOT EXISTS credentials (
-			id TEXT PRIMARY KEY, user_id TEXT, credential_id TEXT, public_key TEXT, sign_count INTEGER)`,
+			id TEXT PRIMARY KEY, user_id TEXT, credential_id TEXT, public_key TEXT, sign_count INTEGER, user_verified INTEGER DEFAULT 1, backup_eligible INTEGER DEFAULT 0, backup_state INTEGER DEFAULT 0)`,
 		`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)`,
 	}
 	for _, s := range stmts {
 		if _, err := db.Exec(s); err != nil {
 			return err
 		}
+	}
+	// Migrate older schemas: add backup flags columns (ignore duplicate-column errors).
+	for _, alt := range []string{
+		`ALTER TABLE credentials ADD COLUMN backup_eligible INTEGER DEFAULT 0`,
+		`ALTER TABLE credentials ADD COLUMN backup_state INTEGER DEFAULT 0`,
+	} {
+		db.Exec(alt)
 	}
 	return nil
 }
@@ -174,19 +234,115 @@ func authAgent(r *http.Request) bool {
 }
 
 func authOwner(r *http.Request) bool {
-	if ownerToken != "" {
-		return r.Header.Get("X-Owner-Session") == ownerToken
+	// item 3: check per-login session token first
+	tok := r.Header.Get("X-Owner-Session")
+	if tok != "" {
+		sessMu.Lock()
+		ts, ok := loginTokens[tok]
+		if ok && time.Since(ts) >= sessionTTL {
+			delete(loginTokens, tok)
+			ok = false
+		}
+		sessMu.Unlock()
+		if ok {
+			return true
+		}
+	}
+	// fall back to static owner token
+	if ownerToken != "" && tok == ownerToken {
+		return true
 	}
 	return allowDev
 }
 
+// authOwnerSession checks only a per-login passkey session token (no static token).
+// Used for enrollment after the first credential exists, so a static token holder
+// cannot enroll their own passkey.
+func authOwnerSession(r *http.Request) bool {
+	tok := r.Header.Get("X-Owner-Session")
+	if tok == "" {
+		return false
+	}
+	sessMu.Lock()
+	ts, ok := loginTokens[tok]
+	if ok && time.Since(ts) >= sessionTTL {
+		delete(loginTokens, tok)
+		ok = false
+	}
+	sessMu.Unlock()
+	if !ok {
+		return false
+	}
+	pruneLoginTokens()
+	return true
+}
+
+func pruneLoginTokens() {
+	sessMu.Lock()
+	defer sessMu.Unlock()
+	now := time.Now()
+	for k, ts := range loginTokens {
+		if now.Sub(ts) >= sessionTTL {
+			delete(loginTokens, k)
+		}
+	}
+	if len(loginTokens) > maxSessionsPerMap {
+		for k := range loginTokens {
+			if len(loginTokens) <= maxSessionsPerMap {
+				break
+			}
+			delete(loginTokens, k)
+		}
+	}
+}
+
+// ---- Session helpers (fixes item 7: expiry + size cap) ----
+
+func pruneExpiredSessions(m map[string]*sessionEntry) {
+	now := time.Now()
+	for k, v := range m {
+		if now.Sub(v.createdAt) > sessionTTL {
+			delete(m, k)
+		}
+	}
+}
+
+// putSession adds a session entry; returns false if the map is full (item 4).
+func putSession(m map[string]*sessionEntry, id, requestID string, data *webauthn.SessionData) bool {
+	sessMu.Lock()
+	defer sessMu.Unlock()
+	pruneExpiredSessions(m)
+	if len(m) >= maxSessionsPerMap {
+		return false
+	}
+	m[id] = &sessionEntry{data: data, createdAt: time.Now(), requestID: requestID}
+	return true
+}
+
+// getSession retrieves and deletes a session entry in one step (item 4: single-use).
+func getSession(m map[string]*sessionEntry, id string) (*sessionEntry, bool) {
+	sessMu.Lock()
+	defer sessMu.Unlock()
+	e, ok := m[id]
+	if !ok {
+		return nil, false
+	}
+	delete(m, id) // single-use: delete on read
+	if time.Since(e.createdAt) > sessionTTL {
+		return nil, false
+	}
+	return e, true
+}
+
+// ---- Request handlers ----
+
 func handleRequests(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, `{"error":"method not allowed"}`, 405)
+		writeError(w, "method not allowed", 405)
 		return
 	}
 	if !authAgent(r) {
-		http.Error(w, `{"error":"unauthorized"}`, 401)
+		writeError(w, "unauthorized", 401)
 		return
 	}
 	var body struct {
@@ -196,7 +352,7 @@ func handleRequests(w http.ResponseWriter, r *http.Request) {
 		TTL        int    `json:"ttl"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, `{"error":"bad request"}`, 400)
+		writeError(w, "bad request", 400)
 		return
 	}
 	if body.TTL <= 0 {
@@ -214,7 +370,7 @@ func handleRequests(w http.ResponseWriter, r *http.Request) {
 		id, body.AgentID, body.TargetHost, body.Scope, body.TTL, nonce, "pending",
 		req.CreatedAt.Format(time.RFC3339), req.ExpiresAt.Format(time.RFC3339), 0)
 	if err != nil {
-		http.Error(w, `{"error":"db error"}`, 500)
+		writeError(w, "db error", 500)
 		return
 	}
 	auditLog(map[string]any{
@@ -231,7 +387,7 @@ func handleRequestByID(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/api/requests/")
 	parts := strings.Split(strings.Trim(path, "/"), "/")
 	if len(parts) == 0 || parts[0] == "" {
-		http.Error(w, `{"error":"not found"}`, 404)
+		writeError(w, "not found", 404)
 		return
 	}
 	requestID := parts[0]
@@ -246,102 +402,186 @@ func handleRequestByID(w http.ResponseWriter, r *http.Request) {
 		Scan(&req.ID, &req.AgentID, &req.TargetHost, &req.Scope, &req.TTL, &req.Nonce, &req.Status,
 			&createdStr, &expiresStr, &req.Verified)
 	if err != nil {
-		http.Error(w, `{"error":"not found"}`, 404)
+		writeError(w, "not found", 404)
 		return
 	}
 	req.CreatedAt, _ = time.Parse(time.RFC3339, createdStr)
 	req.ExpiresAt, _ = time.Parse(time.RFC3339, expiresStr)
 
+	if r.Method == http.MethodGet && action == "" {
+		if !authOwner(r) {
+			writeError(w, "unauthorized", 401)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(req)
+		return
+	}
 	switch action {
 	case "challenge":
 		handleChallenge(w, r, &req)
 	case "verify":
 		handleVerify(w, r, &req)
 	default:
-		http.Error(w, `{"error":"not found"}`, 404)
+		writeError(w, "not found", 404)
 	}
 }
 
 func handleChallenge(w http.ResponseWriter, r *http.Request, req *Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, `{"error":"method not allowed"}`, 405)
+		writeError(w, "method not allowed", 405)
 		return
 	}
 	if !authOwner(r) {
-		http.Error(w, `{"error":"unauthorized"}`, 401)
+		writeError(w, "unauthorized", 401)
 		return
 	}
 	if req.Status != "pending" {
-		http.Error(w, `{"error":"request not pending"}`, 409)
+		writeError(w, "request not pending", 409)
 		return
 	}
 	if time.Now().After(req.ExpiresAt) {
-		http.Error(w, `{"error":"request expired"}`, 410)
+		writeError(w, "request expired", 410)
 		return
 	}
-	challenge := ComputeChallenge(req.ID, req.AgentID, req.TargetHost, req.Scope, req.TTL, req.Nonce)
+	user, err := getOwnerUser()
+	if err != nil {
+		writeError(w, "internal error", 500)
+		return
+	}
+	if len(user.Credentials) == 0 {
+		writeError(w, "no credentials registered", 400)
+		return
+	}
+	// item 1: build a WebAuthn assertion challenge bound to the request (payload hash)
+	challengeStr := ComputeChallenge(req.ID, req.AgentID, req.TargetHost, req.Scope, req.TTL, req.Nonce)
+	challengeBytes, _ := base64.RawURLEncoding.DecodeString(challengeStr)
+	// store challenge for the verify step
 	db.Exec(`DELETE FROM challenges WHERE request_id=?`, req.ID)
 	db.Exec(`INSERT INTO challenges (request_id,value,expires_at,used) VALUES (?,?,?,0)`,
-		req.ID, challenge, time.Now().Add(5*time.Minute).Format(time.RFC3339))
-	json.NewEncoder(w).Encode(map[string]any{
-		"challenge":        challenge,
-		"userVerification": "required",
-	})
+		req.ID, challengeStr, time.Now().Add(5*time.Minute).Format(time.RFC3339))
+	// run BeginLogin to get a proper WebAuthn ceremony with session data
+	opts, session, err := wn.BeginLogin(user,
+		webauthn.WithUserVerification(protocol.VerificationRequired),
+	)
+	if err != nil {
+		writeError(w, "internal error", 500)
+		return
+	}
+	// bind the approval to the request: override the random challenge with the payload hash
+	session.Challenge = challengeStr
+	opts.Response.Challenge = protocol.URLEncodedBase64(challengeBytes)
+	sessID := uuid.NewString()
+	if !putSession(challengeSess, sessID, req.ID, session) {
+		writeError(w, "server busy, try again", 503)
+		return
+	}
+	w.Header().Set("X-Session-ID", sessID)
+	json.NewEncoder(w).Encode(opts)
 }
 
 func handleVerify(w http.ResponseWriter, r *http.Request, req *Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, `{"error":"method not allowed"}`, 405)
+		writeError(w, "method not allowed", 405)
 		return
 	}
 	if !authOwner(r) {
-		http.Error(w, `{"error":"unauthorized"}`, 401)
+		writeError(w, "unauthorized", 401)
 		return
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	if req.Status != "pending" {
-		http.Error(w, `{"error":"already verified"}`, 409)
+		writeError(w, "already verified", 409)
 		return
 	}
-	var body struct {
-		Challenge string `json:"challenge"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, `{"error":"bad request"}`, 400)
+	// item 1: parse the WebAuthn assertion response
+	sessID := r.Header.Get("X-Session-ID")
+	if sessID == "" {
+		writeError(w, "missing session", 400)
 		return
 	}
-	if body.Challenge == "" {
-		http.Error(w, `{"error":"challenge required"}`, 400)
+	entry, ok := getSession(challengeSess, sessID)
+	if !ok {
+		writeError(w, "invalid or expired session", 400)
 		return
 	}
-	var storedChallenge, expiresAt string
-	var used int
-	err := db.QueryRow(`SELECT value,expires_at,used FROM challenges WHERE request_id=?`, req.ID).
-		Scan(&storedChallenge, &expiresAt, &used)
+	session := entry.data
+	// bind approval to the request: reject session/request mismatches
+	if entry.requestID != req.ID {
+		writeError(w, "session does not match request", 403)
+		return
+	}
+	user, err := getOwnerUser()
 	if err != nil {
-		http.Error(w, `{"error":"no challenge"}`, 409)
+		writeError(w, "internal error", 500)
 		return
 	}
-	if used == 1 {
-		http.Error(w, `{"error":"challenge already used"}`, 409)
+	// hash from the DB row: recompute expected challenge and compare
+	expectedChallenge := ComputeChallenge(req.ID, req.AgentID, req.TargetHost, req.Scope, req.TTL, req.Nonce)
+	if session.Challenge != expectedChallenge {
+		writeError(w, "challenge mismatch", 403)
 		return
 	}
-	expTime, _ := time.Parse(time.RFC3339, expiresAt)
-	if time.Now().After(expTime) {
-		http.Error(w, `{"error":"challenge expired"}`, 410)
+	if time.Now().After(req.ExpiresAt) {
+		writeError(w, "request expired", 410)
 		return
 	}
-	if body.Challenge != storedChallenge {
-		http.Error(w, `{"error":"challenge mismatch"}`, 403)
+	// check challenge row (used/expiry) from DB; fail closed on any read
+	// error (including a missing row) so an unusable challenge never approves
+	var challengeUsed int
+	var challengeExpires string
+	if err := db.QueryRow(`SELECT used,expires_at FROM challenges WHERE request_id=?`, req.ID).Scan(&challengeUsed, &challengeExpires); err != nil {
+		writeError(w, "internal error", 500)
 		return
 	}
-	db.Exec(`UPDATE challenges SET used=1 WHERE request_id=?`, req.ID)
-	db.Exec(`UPDATE requests SET status='approved',verified=1 WHERE id=?`, req.ID)
+	if challengeUsed == 1 {
+		writeError(w, "challenge already used", 409)
+		return
+	}
+	if ce, err := time.Parse(time.RFC3339, challengeExpires); err == nil && time.Now().After(ce) {
+		writeError(w, "challenge expired", 410)
+		return
+	}
+	credential, err := wn.FinishLogin(user, *session, r)
+	if err != nil {
+		writeError(w, "assertion verification failed", 403)
+		return
+	}
+	if credential.Authenticator.CloneWarning {
+		writeError(w, "cloned authenticator detected", 403)
+		return
+	}
+	// atomic approval write
+	credID := base64.RawURLEncoding.EncodeToString(credential.ID)
+	tx, err := db.Begin()
+	if err != nil {
+		writeError(w, "internal error", 500)
+		return
+	}
+	if _, err := tx.Exec(`UPDATE credentials SET sign_count=? WHERE credential_id=?`, credential.Authenticator.SignCount, credID); err != nil {
+		tx.Rollback()
+		writeError(w, "internal error", 500)
+		return
+	}
+	if _, err := tx.Exec(`UPDATE challenges SET used=1 WHERE request_id=?`, req.ID); err != nil {
+		tx.Rollback()
+		writeError(w, "internal error", 500)
+		return
+	}
+	if _, err := tx.Exec(`UPDATE requests SET status='approved',verified=1 WHERE id=?`, req.ID); err != nil {
+		tx.Rollback()
+		writeError(w, "internal error", 500)
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		writeError(w, "internal error", 500)
+		return
+	}
 	auditLog(map[string]any{
 		"request_id": req.ID, "agent_id": req.AgentID, "target_host": req.TargetHost,
 		"scope": req.Scope, "ttl": req.TTL, "verified": true,
-		"approved_by_device": "owner-phone",
+		"approved_by_device": "owner-passkey",
 		"timestamp":          time.Now().UTC().Format(time.RFC3339),
 	})
 	json.NewEncoder(w).Encode(map[string]string{"status": "approved"})
@@ -349,7 +589,12 @@ func handleVerify(w http.ResponseWriter, r *http.Request, req *Request) {
 
 func handlePushSubscribe(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, `{"error":"method not allowed"}`, 405)
+		writeError(w, "method not allowed", 405)
+		return
+	}
+	// Fix item 4: require owner auth for push subscribe
+	if !authOwner(r) {
+		writeError(w, "unauthorized", 401)
 		return
 	}
 	var body struct {
@@ -360,7 +605,7 @@ func handlePushSubscribe(w http.ResponseWriter, r *http.Request) {
 		} `json:"keys"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, `{"error":"bad request"}`, 400)
+		writeError(w, "bad request", 400)
 		return
 	}
 	db.Exec(`INSERT OR REPLACE INTO push_subs (endpoint,p256dh,auth) VALUES (?,?,?)`,
@@ -371,17 +616,17 @@ func handlePushSubscribe(w http.ResponseWriter, r *http.Request) {
 
 func handleTestPush(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, `{"error":"method not allowed"}`, 405)
+		writeError(w, "method not allowed", 405)
 		return
 	}
 	if !authOwner(r) {
-		http.Error(w, `{"error":"unauthorized"}`, 401)
+		writeError(w, "unauthorized", 401)
 		return
 	}
 	payload := map[string]string{"requestId": "test", "type": "test-push"}
 	b, _ := json.Marshal(payload)
 	if len(b) >= 2048 {
-		http.Error(w, `{"error":"payload too large"}`, 400)
+		writeError(w, "payload too large", 400)
 		return
 	}
 	sent := sendPushToAll(b)
@@ -419,7 +664,7 @@ func sendPushToAll(b []byte) int {
 			VAPIDPrivateKey: vapidPriv,
 			TTL:             30,
 		})
-	if err != nil {
+		if err != nil {
 			auditLog(map[string]any{"event": "push-error", "error": err.Error()})
 			continue
 		}
@@ -429,11 +674,11 @@ func sendPushToAll(b []byte) int {
 	return sent
 }
 
-// ---- WebAuthn ----
+// ---- WebAuthn (fixes items 1, 2, 3, 4, 6) ----
 
 func getOwnerUser() (*waUser, error) {
 	user := &waUser{ID: []byte("owner"), Name: "owner", DisplayName: "Owner"}
-	rows, err := db.Query(`SELECT credential_id,public_key,sign_count FROM credentials WHERE user_id='owner'`)
+	rows, err := db.Query(`SELECT credential_id,public_key,sign_count,user_verified,backup_eligible,backup_state FROM credentials WHERE user_id='owner'`)
 	if err != nil {
 		return nil, err
 	}
@@ -441,13 +686,23 @@ func getOwnerUser() (*waUser, error) {
 	for rows.Next() {
 		var credID, pubKey string
 		var signCount int
-		if err := rows.Scan(&credID, &pubKey, &signCount); err == nil {
+		var userVerified int
+		var backupEligible, backupState int
+		if err := rows.Scan(&credID, &pubKey, &signCount, &userVerified, &backupEligible, &backupState); err == nil {
 			credBytes, _ := base64.RawURLEncoding.DecodeString(credID)
 			pubBytes, _ := base64.RawURLEncoding.DecodeString(pubKey)
 			user.Credentials = append(user.Credentials, webauthn.Credential{
 				ID:        credBytes,
 				PublicKey: pubBytes,
-				Flags:     webauthn.CredentialFlags{UserPresent: true},
+				Flags: webauthn.CredentialFlags{
+					UserPresent:    true,
+					UserVerified:   userVerified == 1,
+					BackupEligible: backupEligible == 1,
+					BackupState:    backupState == 1,
+				},
+				Authenticator: webauthn.Authenticator{
+					SignCount: uint32(signCount),
+				},
 			})
 		}
 	}
@@ -456,16 +711,31 @@ func getOwnerUser() (*waUser, error) {
 
 func handleRegBegin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, `{"error":"method not allowed"}`, 405)
+		writeError(w, "method not allowed", 405)
 		return
 	}
-	if !authOwner(r) && !validBootstrap(r) {
-		http.Error(w, `{"error":"unauthorized"}`, 401)
+	// Fix item 3: do NOT burn bootstrap token here — only validate it.
+	// The token is burned in handleRegFinish after credential insert.
+	// After the first credential exists, a static owner token alone cannot enroll;
+	// require a passkey login session or a fresh bootstrap token.
+	var credCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM credentials`).Scan(&credCount); err != nil {
+		writeError(w, "internal error", 500)
+		return
+	}
+	var allowed bool
+	if credCount > 0 {
+		allowed = authOwnerSession(r) || validBootstrap(r)
+	} else {
+		allowed = authOwner(r) || validBootstrap(r)
+	}
+	if !allowed {
+		writeError(w, "unauthorized", 401)
 		return
 	}
 	user, err := getOwnerUser()
 	if err != nil {
-		http.Error(w, `{"error":err.Error()}`, 500)
+		writeError(w, "internal error", 500)
 		return
 	}
 	opts, session, err := wn.BeginRegistration(user,
@@ -476,51 +746,130 @@ func handleRegBegin(w http.ResponseWriter, r *http.Request) {
 		}),
 	)
 	if err != nil {
-		http.Error(w, `{"error":err.Error()}`, 500)
+		writeError(w, "internal error", 500)
 		return
 	}
 	sessID := uuid.NewString()
-	sessMu.Lock()
-	regSess[sessID] = session
-	sessMu.Unlock()
+	if !putSession(regSess, sessID, "", session) {
+		writeError(w, "server busy, try again", 503)
+		return
+	}
 	w.Header().Set("X-Session-ID", sessID)
 	json.NewEncoder(w).Encode(opts)
 }
 
 func handleRegFinish(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, `{"error":"method not allowed"}`, 405)
+		writeError(w, "method not allowed", 405)
+		return
+	}
+	// item 4: require owner auth or bootstrap token; after first credential,
+	// static owner token alone cannot enroll (needs passkey session/bootstrap).
+	var credCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM credentials`).Scan(&credCount); err != nil {
+		writeError(w, "internal error", 500)
+		return
+	}
+	var allowed bool
+	if credCount > 0 {
+		allowed = authOwnerSession(r) || validBootstrap(r)
+	} else {
+		allowed = authOwner(r) || validBootstrap(r)
+	}
+	if !allowed {
+		writeError(w, "unauthorized", 401)
 		return
 	}
 	sessID := r.Header.Get("X-Session-ID")
 	if sessID == "" {
-		http.Error(w, `{"error":"missing session"}`, 400)
+		writeError(w, "missing session", 400)
 		return
 	}
-	sessMu.Lock()
-	session, ok := regSess[sessID]
-	if ok {
-		delete(regSess, sessID)
-	}
-	sessMu.Unlock()
+	entry, ok := getSession(regSess, sessID)
 	if !ok {
-		http.Error(w, `{"error":"invalid session"}`, 400)
+		writeError(w, "invalid or expired session", 400)
 		return
 	}
+	session := entry.data
 	user, err := getOwnerUser()
 	if err != nil {
-		http.Error(w, `{"error":err.Error()}`, 500)
+		writeError(w, "internal error", 500)
 		return
 	}
 	credential, err := wn.FinishRegistration(user, *session, r)
 	if err != nil {
-		http.Error(w, `{"error":err.Error()}`, 400)
+		writeError(w, "registration failed", 400)
 		return
 	}
 	credID := base64.RawURLEncoding.EncodeToString(credential.ID)
 	pubKey := base64.RawURLEncoding.EncodeToString(credential.PublicKey)
-	db.Exec(`INSERT INTO credentials (id,user_id,credential_id,public_key,sign_count) VALUES (?,?,?,?,?)`,
-		uuid.NewString(), "owner", credID, pubKey, credential.Authenticator.SignCount)
+	// item 5: check INSERT error, then burn bootstrap — both inside transaction
+	tx, err := db.Begin()
+	if err != nil {
+		writeError(w, "internal error", 500)
+		return
+	}
+	// atomic bootstrap check + TOCTOU guard inside the transaction.
+	// Skip the in-transaction count check only for a passkey login session;
+	// static-token and bootstrap paths re-check to close the first-enrollment race.
+	isPasskeySession := authOwnerSession(r)
+	if !isPasskeySession {
+		var cnt int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM credentials`).Scan(&cnt); err != nil {
+			tx.Rollback()
+			writeError(w, "internal error", 500)
+			return
+		}
+		if cnt > 0 {
+			tx.Rollback()
+			writeError(w, "enrollment already complete", 403)
+			return
+		}
+	}
+	if !authOwner(r) {
+		var bu string
+		if err := tx.QueryRow(`SELECT value FROM meta WHERE key='bootstrap_used'`).Scan(&bu); err != nil {
+			// A missing row simply means bootstrap has not been used; any other
+			// read failure must not fail open — abort the transaction.
+			if err != sql.ErrNoRows {
+				tx.Rollback()
+				writeError(w, "internal error", 500)
+				return
+			}
+		}
+		if bu == "1" {
+			tx.Rollback()
+			writeError(w, "bootstrap already used", 403)
+			return
+		}
+	}
+	be := 0
+	if credential.Flags.BackupEligible {
+		be = 1
+	}
+	bs := 0
+	if credential.Flags.BackupState {
+		bs = 1
+	}
+	_, err = tx.Exec(`INSERT INTO credentials (id,user_id,credential_id,public_key,sign_count,user_verified,backup_eligible,backup_state) VALUES (?,?,?,?,?,?,?,?)`,
+		uuid.NewString(), "owner", credID, pubKey, credential.Authenticator.SignCount, 1, be, bs)
+	if err != nil {
+		tx.Rollback()
+		writeError(w, "failed to store credential", 500)
+		return
+	}
+	if !authOwner(r) {
+		_, err = tx.Exec(`INSERT OR REPLACE INTO meta (key,value) VALUES ('bootstrap_used','1')`)
+		if err != nil {
+			tx.Rollback()
+			writeError(w, "failed to burn bootstrap", 500)
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		writeError(w, "internal error", 500)
+		return
+	}
 	auditLog(map[string]any{"event": "passkey-registered", "timestamp": time.Now().UTC().Format(time.RFC3339)})
 	w.WriteHeader(200)
 	json.NewEncoder(w).Encode(map[string]string{"status": "registered"})
@@ -528,67 +877,82 @@ func handleRegFinish(w http.ResponseWriter, r *http.Request) {
 
 func handleLoginBegin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, `{"error":"method not allowed"}`, 405)
+		writeError(w, "method not allowed", 405)
 		return
 	}
 	user, err := getOwnerUser()
 	if err != nil {
-		http.Error(w, `{"error":err.Error()}`, 500)
+		writeError(w, "internal error", 500)
 		return
 	}
 	if len(user.Credentials) == 0 {
-		http.Error(w, `{"error":"no credentials registered"}`, 400)
+		writeError(w, "no credentials registered", 400)
 		return
 	}
-	opts, session, err := wn.BeginLogin(user)
+	opts, session, err := wn.BeginLogin(user,
+		webauthn.WithUserVerification(protocol.VerificationRequired),
+	)
 	if err != nil {
-		http.Error(w, `{"error":err.Error()}`, 500)
+		writeError(w, "internal error", 500)
 		return
 	}
 	sessID := uuid.NewString()
-	sessMu.Lock()
-	loginSess[sessID] = session
-	sessMu.Unlock()
+	if !putSession(loginSess, sessID, "", session) {
+		writeError(w, "server busy, try again", 503)
+		return
+	}
 	w.Header().Set("X-Session-ID", sessID)
 	json.NewEncoder(w).Encode(opts)
 }
 
 func handleLoginFinish(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, `{"error":"method not allowed"}`, 405)
+		writeError(w, "method not allowed", 405)
 		return
 	}
 	sessID := r.Header.Get("X-Session-ID")
 	if sessID == "" {
-		http.Error(w, `{"error":"missing session"}`, 400)
+		writeError(w, "missing session", 400)
 		return
 	}
-	sessMu.Lock()
-	session, ok := loginSess[sessID]
-	if ok {
-		delete(loginSess, sessID)
-	}
-	sessMu.Unlock()
+	entry, ok := getSession(loginSess, sessID)
 	if !ok {
-		http.Error(w, `{"error":"invalid session"}`, 400)
+		writeError(w, "invalid or expired session", 400)
 		return
 	}
+	session := entry.data
 	user, err := getOwnerUser()
 	if err != nil {
-		http.Error(w, `{"error":err.Error()}`, 500)
+		writeError(w, "internal error", 500)
 		return
 	}
 	credential, err := wn.FinishLogin(user, *session, r)
 	if err != nil {
-		http.Error(w, `{"error":err.Error()}`, 400)
+		writeError(w, "login failed", 400)
 		return
 	}
 	credID := base64.RawURLEncoding.EncodeToString(credential.ID)
-	db.Exec(`UPDATE credentials SET sign_count=? WHERE credential_id=?`, credential.Authenticator.SignCount, credID)
+	be := 0
+	if credential.Flags.BackupEligible {
+		be = 1
+	}
+	bs := 0
+	if credential.Flags.BackupState {
+		bs = 1
+	}
+	db.Exec(`UPDATE credentials SET sign_count=?,backup_eligible=?,backup_state=? WHERE credential_id=?`, credential.Authenticator.SignCount, be, bs, credID)
+	// item 3: issue a server-side session token so the PWA can use it for subsequent requests
+	sessionToken := uuid.NewString()
+	pruneLoginTokens()
+	sessMu.Lock()
+	loginTokens[sessionToken] = time.Now()
+	sessMu.Unlock()
 	auditLog(map[string]any{"event": "passkey-login", "timestamp": time.Now().UTC().Format(time.RFC3339)})
 	w.WriteHeader(200)
-	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+	json.NewEncoder(w).Encode(map[string]any{"status": "ok", "sessionToken": sessionToken})
 }
+
+// ---- Bootstrap token management (fixes item 3) ----
 
 func validBootstrap(r *http.Request) bool {
 	if bootstrap == "" {
@@ -599,32 +963,13 @@ func validBootstrap(r *http.Request) bool {
 		return false
 	}
 	var v string
-	db.QueryRow(`SELECT value FROM meta WHERE key='bootstrap_used'`).Scan(&v)
-	if v == "1" {
+	if err := db.QueryRow(`SELECT value FROM meta WHERE key='bootstrap_used'`).Scan(&v); err != nil {
+		if err == sql.ErrNoRows {
+			// No row yet: bootstrap has not been used, so the token is valid.
+			return true
+		}
+		log.Printf("bootstrap_used lookup failed: %v", err)
 		return false
 	}
-	db.Exec(`INSERT OR REPLACE INTO meta (key,value) VALUES ('bootstrap_used','1')`)
-	return true
-}
-
-type waUser struct {
-	ID          []byte
-	Name        string
-	DisplayName string
-	Credentials []webauthn.Credential
-}
-
-func (u *waUser) WebAuthnID() []byte                         { return u.ID }
-func (u *waUser) WebAuthnName() string                       { return u.Name }
-func (u *waUser) WebAuthnDisplayName() string                { return u.DisplayName }
-func (u *waUser) WebAuthnCredentials() []webauthn.Credential { return u.Credentials }
-func (u *waUser) WebAuthnIcon() string                       { return "" }
-
-// expose types for tests
-var _ = protocol.PublicKeyCredentialRequestOptions{}
-var _ = webpush.GenerateVAPIDKeys
-
-
-func debugTest() {
-	println("handleRequestByID called")
+	return v != "1"
 }

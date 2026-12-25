@@ -1,0 +1,20 @@
+# Binary
+approval-gate
+*.exe
+
+# Database
+*.db
+*.db-*
+
+# OS files
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
+
+# Env
+.env
+*.env
+.gomodcache/
+.gocache/

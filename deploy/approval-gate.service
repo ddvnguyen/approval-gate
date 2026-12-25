@@ -1,0 +1,17 @@
+[Unit]
+Description=Approval Gate - WebAuthn + Web Push
+After=network.target
+
+[Service]
+Type=simple
+User=approvalgate
+WorkingDirectory=/opt/approval-gate
+ExecStart=/opt/approval-gate/approval-gate
+Restart=on-failure
+RestartSec=5s
+EnvironmentFile=/etc/approval-gate/env
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
