@@ -583,43 +583,57 @@ func handleVerify(w http.ResponseWriter, r *http.Request, req *Request) {
 		writeError(w, "unauthorized", 401)
 		return
 	}
+	if !verifyAndApprove(w, r, req) {
+		return
+	}
+	// Vault approval sync runs after the approval mutex is released: it is a
+	// network call bounded by the vault client timeout and must not block
+	// other owner approvals. Best-effort; see syncVaultApproval.
+	syncVaultApproval(req)
+	json.NewEncoder(w).Encode(map[string]string{"status": "approved"})
+}
+
+// verifyAndApprove runs the locked verify-then-approve section under mu.
+// Every failure path writes the error response and returns false; true means
+// the request was approved and audited.
+func verifyAndApprove(w http.ResponseWriter, r *http.Request, req *Request) bool {
 	mu.Lock()
 	defer mu.Unlock()
 	if req.Status != "pending" {
 		writeError(w, "already verified", 409)
-		return
+		return false
 	}
 	// item 1: parse the WebAuthn assertion response
 	sessID := r.Header.Get("X-Session-ID")
 	if sessID == "" {
 		writeError(w, "missing session", 400)
-		return
+		return false
 	}
 	entry, ok := getSession(challengeSess, sessID)
 	if !ok {
 		writeError(w, "invalid or expired session", 400)
-		return
+		return false
 	}
 	session := entry.data
 	// bind approval to the request: reject session/request mismatches
 	if entry.requestID != req.ID {
 		writeError(w, "session does not match request", 403)
-		return
+		return false
 	}
 	user, err := getOwnerUser()
 	if err != nil {
 		writeError(w, "internal error", 500)
-		return
+		return false
 	}
 	// hash from the DB row: recompute expected challenge and compare
 	expectedChallenge := ComputeChallenge(req.ID, req.AgentID, req.TargetHost, req.Scope, req.TTL, req.Nonce)
 	if session.Challenge != expectedChallenge {
 		writeError(w, "challenge mismatch", 403)
-		return
+		return false
 	}
 	if time.Now().After(req.ExpiresAt) {
 		writeError(w, "request expired", 410)
-		return
+		return false
 	}
 	// check challenge row (used/expiry) from DB; fail closed on any read
 	// error (including a missing row) so an unusable challenge never approves
@@ -627,50 +641,50 @@ func handleVerify(w http.ResponseWriter, r *http.Request, req *Request) {
 	var challengeExpires string
 	if err := db.QueryRow(`SELECT used,expires_at FROM challenges WHERE request_id=?`, req.ID).Scan(&challengeUsed, &challengeExpires); err != nil {
 		writeError(w, "internal error", 500)
-		return
+		return false
 	}
 	if challengeUsed == 1 {
 		writeError(w, "challenge already used", 409)
-		return
+		return false
 	}
 	if ce, err := time.Parse(time.RFC3339, challengeExpires); err == nil && time.Now().After(ce) {
 		writeError(w, "challenge expired", 410)
-		return
+		return false
 	}
 	credential, err := wn.FinishLogin(user, *session, r)
 	if err != nil {
 		writeError(w, "assertion verification failed", 403)
-		return
+		return false
 	}
 	if credential.Authenticator.CloneWarning {
 		writeError(w, "cloned authenticator detected", 403)
-		return
+		return false
 	}
 	// atomic approval write
 	credID := base64.RawURLEncoding.EncodeToString(credential.ID)
 	tx, err := db.Begin()
 	if err != nil {
 		writeError(w, "internal error", 500)
-		return
+		return false
 	}
 	if _, err := tx.Exec(`UPDATE credentials SET sign_count=? WHERE credential_id=?`, credential.Authenticator.SignCount, credID); err != nil {
 		tx.Rollback()
 		writeError(w, "internal error", 500)
-		return
+		return false
 	}
 	if _, err := tx.Exec(`UPDATE challenges SET used=1 WHERE request_id=?`, req.ID); err != nil {
 		tx.Rollback()
 		writeError(w, "internal error", 500)
-		return
+		return false
 	}
 	if _, err := tx.Exec(`UPDATE requests SET status='approved',verified=1 WHERE id=?`, req.ID); err != nil {
 		tx.Rollback()
 		writeError(w, "internal error", 500)
-		return
+		return false
 	}
 	if err := tx.Commit(); err != nil {
 		writeError(w, "internal error", 500)
-		return
+		return false
 	}
 	auditLog(map[string]any{
 		"request_id": req.ID, "agent_id": req.AgentID, "target_host": req.TargetHost,
@@ -678,8 +692,7 @@ func handleVerify(w http.ResponseWriter, r *http.Request, req *Request) {
 		"approved_by_device": "owner-passkey",
 		"timestamp":          time.Now().UTC().Format(time.RFC3339),
 	})
-	syncVaultApproval(req)
-	json.NewEncoder(w).Encode(map[string]string{"status": "approved"})
+	return true
 }
 
 // syncVaultApproval applies the in-memory credential values to the Agent
