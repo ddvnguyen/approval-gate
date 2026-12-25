@@ -828,11 +828,14 @@ func handleRegFinish(w http.ResponseWriter, r *http.Request) {
 	}
 	if !authOwner(r) {
 		var bu string
-		if err := tx.QueryRow(`SELECT value FROM meta WHERE key='bootstrap_used'`).Scan(&bu); err != nil && err != sql.ErrNoRows {
-			// A missing row simply means bootstrap has not been used. Log any
-			// other read failure and proceed with the default (unused) value,
-			// preserving the original semantics.
-			log.Printf("bootstrap_used lookup failed: %v", err)
+		if err := tx.QueryRow(`SELECT value FROM meta WHERE key='bootstrap_used'`).Scan(&bu); err != nil {
+			// A missing row simply means bootstrap has not been used; any other
+			// read failure must not fail open — abort the transaction.
+			if err != sql.ErrNoRows {
+				tx.Rollback()
+				writeError(w, "internal error", 500)
+				return
+			}
 		}
 		if bu == "1" {
 			tx.Rollback()
