@@ -19,12 +19,16 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/fxamacker/cbor/v2"
 )
 
 const (
 	mockAgentVaultToken = "mock-vault-agent-token"
+	// Dedicated vault owner token for headless admin approve/reject —
+	// distinct from the gate's OWNER_SESSION_TOKEN.
+	mockVaultOwnerToken = "mock-vault-owner-token"
 	mockVaultHeader     = "test-vault"
 	vaultSecret         = "sup3r-s3cret-VALUE"
 	// The mock create reply carries an approval_url with an av_appr_ token;
@@ -108,12 +112,13 @@ func (m *vaultMock) recorded() []vaultMockCall {
 // configureVault points the gate globals at the mock and restores them after
 // the test.
 func configureVault(t *testing.T, m *vaultMock) {
-	oldURL, oldTok, oldHdr := agentVaultURL, agentVaultToken, vaultHeaderValue
+	oldURL, oldTok, oldHdr, oldOwner := agentVaultURL, agentVaultToken, vaultHeaderValue, agentVaultOwnerToken
 	agentVaultURL = m.server.URL
 	agentVaultToken = mockAgentVaultToken
 	vaultHeaderValue = mockVaultHeader
+	agentVaultOwnerToken = mockVaultOwnerToken
 	t.Cleanup(func() {
-		agentVaultURL, agentVaultToken, vaultHeaderValue = oldURL, oldTok, oldHdr
+		agentVaultURL, agentVaultToken, vaultHeaderValue, agentVaultOwnerToken = oldURL, oldTok, oldHdr, oldOwner
 	})
 }
 
@@ -449,8 +454,8 @@ func TestSyncVaultApprovalSuccess(t *testing.T) {
 	if ac.Method != http.MethodPost || ac.Path != "/v1/admin/proposals/prop-sync-1/approve" {
 		t.Errorf("approve call = %s %s", ac.Method, ac.Path)
 	}
-	if ac.Auth != "Bearer "+ownerToken {
-		t.Errorf("approve auth = %q, want bearer owner token", ac.Auth)
+	if ac.Auth != "Bearer "+mockVaultOwnerToken {
+		t.Errorf("approve auth = %q, want bearer vault owner token", ac.Auth)
 	}
 	if ac.Vault != mockVaultHeader {
 		t.Errorf("approve X-Vault = %q, want %q", ac.Vault, mockVaultHeader)
@@ -518,7 +523,7 @@ func TestSyncVaultApprovalError(t *testing.T) {
 	if len(calls) != 2 {
 		t.Fatalf("vault calls = %d, want 2", len(calls))
 	}
-	if calls[1].Path != "/v1/admin/proposals/prop-sync-err/approve" || calls[1].Auth != "Bearer "+ownerToken {
+	if calls[1].Path != "/v1/admin/proposals/prop-sync-err/approve" || calls[1].Auth != "Bearer "+mockVaultOwnerToken {
 		t.Errorf("approve call = %+v", calls[1])
 	}
 }
@@ -627,5 +632,57 @@ func TestVaultDisabled(t *testing.T) {
 	}
 	if creds := peekVaultCreds(rid); creds != nil {
 		t.Errorf("values stored while vault disabled: %v", creds)
+	}
+}
+
+// TestSweepExpiredVaultCreds covers the runtime sweeper: held credential
+// values are dropped when the request row is gone or its TTL passed, expired
+// pending rows flip to 'error' so agents stop waiting, and live rows keep
+// their values. Only counts/statuses are asserted — never values.
+func TestSweepExpiredVaultCreds(t *testing.T) {
+	created := time.Now().Format(time.RFC3339)
+	past := time.Now().Add(-time.Hour).Format(time.RFC3339)
+	future := time.Now().Add(time.Hour).Format(time.RFC3339)
+
+	insert := func(id, expires string) {
+		t.Helper()
+		_, err := db.Exec(`INSERT INTO requests (id, agent_id, target_host, scope, ttl, nonce, status, created_at, expires_at, verified, vault_status)
+			VALUES (?, 'sweep-agent', 'example.com', 'read', 300, 'n', 'pending', ?, ?, 0, 'pending')`, id, created, expires)
+		if err != nil {
+			t.Fatalf("insert %s: %v", id, err)
+		}
+		t.Cleanup(func() { db.Exec(`DELETE FROM requests WHERE id=?`, id) })
+	}
+	insert("sweep-expired", past)
+	insert("sweep-live", future)
+
+	storeVaultCreds("sweep-expired", map[string]string{"K": "v-expired"})
+	storeVaultCreds("sweep-live", map[string]string{"K": "v-live"})
+	storeVaultCreds("sweep-missing", map[string]string{"K": "v-missing"}) // row never inserted
+	t.Cleanup(func() {
+		vaultCredsMu.Lock()
+		delete(vaultCreds, "sweep-expired")
+		delete(vaultCreds, "sweep-live")
+		delete(vaultCreds, "sweep-missing")
+		vaultCredsMu.Unlock()
+	})
+
+	if dropped := sweepExpiredVaultCredsOnce(); dropped != 2 {
+		t.Fatalf("dropped = %d, want 2 (expired row + missing row)", dropped)
+	}
+	if c := peekVaultCreds("sweep-expired"); c != nil {
+		t.Error("expired request kept its credential values")
+	}
+	if c := peekVaultCreds("sweep-missing"); c != nil {
+		t.Error("missing-row request kept its credential values")
+	}
+	if c := peekVaultCreds("sweep-live"); c == nil {
+		t.Error("live request lost its credential values")
+	}
+	if _, _, _, vaultStatus := requestVaultRow(t, "sweep-expired"); vaultStatus != "error" {
+		t.Errorf("expired pending row vault_status = %q, want error", vaultStatus)
+	}
+	if _, _, _, vaultStatus := requestVaultRow(t, "sweep-live"); vaultStatus != "pending" {
+		t.Errorf("live row vault_status = %q, want pending", vaultStatus)
 	}
 }

@@ -202,6 +202,18 @@ async function fetchRequest(requestId) {
   details.style.display = 'block';
   details.textContent =
     `Request ${req.requestId}: ${req.agentId} -> ${req.targetHost} (${req.scope}), TTL ${req.ttl}s; status: ${req.status}`;
+  // Vault metadata: show the owner exactly what they are about to grant —
+  // message, services and credential KEY NAMES (never the values).
+  const vaultBits = [];
+  if (req.vaultMessage) vaultBits.push(`Vault message: ${req.vaultMessage}`);
+  if (req.vaultServices && req.vaultServices.length) vaultBits.push(`Services: ${req.vaultServices.join(', ')}`);
+  if (req.vaultKeyNames && req.vaultKeyNames.length) vaultBits.push(`Credential keys: ${req.vaultKeyNames.join(', ')}`);
+  if (req.vaultPayloadDigest) vaultBits.push(`Payload digest: ${req.vaultPayloadDigest}`);
+  if (vaultBits.length) {
+    const vaultLine = document.createElement('div');
+    vaultLine.textContent = vaultBits.join(' · ');
+    details.appendChild(vaultLine);
+  }
   if (req.status === 'pending' && !details.querySelector('button')) {
     const btn = document.createElement('button');
     btn.textContent = 'Approve';

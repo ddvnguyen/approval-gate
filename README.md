@@ -12,7 +12,7 @@ Go + SQLite Approval Gate API + static PWA for passkey (WebAuthn) + Web Push app
 
 ## Challenge binding
 
-`base64url(SHA256(requestId | agentId | targetHost | scope | ttl | nonce))`, `rpID: approve.ddvnguyen.com`, `userVerification: required`, single-use, 5-min expiry.
+`base64url(SHA256(requestId | agentId | targetHost | scope | ttl | nonce | vaultPayloadDigest))`, `rpID: approve.ddvnguyen.com`, `userVerification: required`, single-use, 5-min expiry. `vaultPayloadDigest` is the hex SHA-256 of `vaultMessage | services | keyNames` for vault requests (empty for plain ones): editing the vault payload changes the challenge the owner signs.
 
 ## Agent Vault (Infisical) verified endpoint contract
 
@@ -30,17 +30,18 @@ Optional: set `AGENT_VAULT_TOKEN` to enable; when unset, a `vault` object in a r
 
 | Env var | Default | Purpose |
 | --- | --- | --- |
-| `AGENT_VAULT_URL` | `https://vault.ddvnguyen.com` | vault base URL |
+| `AGENT_VAULT_URL` | `http://10.10.10.20:14321` | vault base URL (internal Agent Vault endpoint) |
 | `AGENT_VAULT_TOKEN` | — (unset → integration off) | agent token for `POST /v1/proposals` |
+| `AGENT_VAULT_OWNER_TOKEN` | — (unset → headless approve/reject fail) | dedicated vault owner token for the admin approve/reject API — NOT the gate's `OWNER_SESSION_TOKEN` |
 | `VAULT_HEADER_VALUE` | `default` | value of the `X-Vault` header |
 
 Flow:
 
 1. `POST /api/requests` accepts an optional `vault` object `{message, services[], credentials:[{key, value, description}]}`. The gate creates a matching vault proposal (only key/description travel in the proposal; values stay out of it) and the 201 response adds `vaultProposalId` and `vaultStatus:"pending"`. If the vault call or the row update fails, the request row is dropped and the API answers 502 — no orphan requests.
-2. On owner passkey approval (`/verify`) the gate applies the stored credential values headlessly through the vault admin API (bearer: `OWNER_SESSION_TOKEN`). `vaultStatus` becomes `approved`, or `error` when the apply fails — the local approval decision stands either way.
+2. On owner passkey approval (`/verify`) the gate applies the stored credential values headlessly through the vault admin API (bearer: `AGENT_VAULT_OWNER_TOKEN`). `vaultStatus` becomes `approved`, or `error` when the apply fails — the local approval decision stands either way.
 3. Agents poll `GET /api/requests/:id/status` (`X-Agent-ID` must match the request's `agentId`) for `status` and `vaultStatus`.
 
-Credential values travel agent → gate → vault but are held in memory only (keyed by request ID), never written to SQLite and never logged. A gate restart loses them: stuck `vault_status='pending'` rows are swept to `'error'` at startup.
+Credential values travel agent → gate → vault but are held in memory only (keyed by request ID), never written to SQLite and never logged. A gate restart loses them: stuck `vault_status='pending'` rows are swept to `'error'` at startup, and a runtime sweeper (once a minute) drops held values whose request row is gone or whose TTL passed, flipping expired `pending` rows to `'error'` — only the dropped count is ever logged.
 
 Known limitations: all agents share one bearer token, so the `X-Agent-ID` check on the status endpoint is a convention, not strong authorization. There is no reject flow yet — proposals for requests that are never approved are left for the vault to expire on its own.
 
@@ -59,7 +60,7 @@ AGENT_BEARER_TOKEN=... OWNER_SESSION_TOKEN=... RP_ID=approve.ddvnguyen.com \
   VAPID_PUBLIC_KEY=... VAPID_PRIVATE_KEY=... ./approval-gate
 ```
 
-Agent Vault integration is optional: set `AGENT_VAULT_TOKEN` (plus `AGENT_VAULT_URL` / `VAULT_HEADER_VALUE` when defaults differ) to enable it — see [Agent Vault integration (gate side)](#agent-vault-integration-gate-side).
+Agent Vault integration is optional: set `AGENT_VAULT_TOKEN` and `AGENT_VAULT_OWNER_TOKEN` (plus `AGENT_VAULT_URL` / `VAULT_HEADER_VALUE` when defaults differ) to enable it — see [Agent Vault integration (gate side)](#agent-vault-integration-gate-side).
 
 ## Tests
 

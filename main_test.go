@@ -57,15 +57,48 @@ func TestChallengeBinding(t *testing.T) {
 	reqID, agentID, host, scope := "r1", "a1", "example.com", "read"
 	ttl := 300
 	nonce := "nonce-xyz"
-	got := ComputeChallenge(reqID, agentID, host, scope, ttl, nonce)
+	got := ComputeChallenge(reqID, agentID, host, scope, ttl, nonce, "")
 	h := sha256.New()
-	fmt.Fprintf(h, "%s|%s|%s|%s|%d|%s", reqID, agentID, host, scope, ttl, nonce)
+	fmt.Fprintf(h, "%s|%s|%s|%s|%d|%s|%s", reqID, agentID, host, scope, ttl, nonce, "")
 	want := base64.RawURLEncoding.EncodeToString(h.Sum(nil))
 	if got != want {
 		t.Fatalf("challenge mismatch: got %s want %s", got, want)
 	}
 	if strings.ContainsAny(got, "+/=") {
 		t.Fatalf("not base64url: %s", got)
+	}
+}
+
+// TestVaultPayloadChangesChallenge proves the review requirement: editing the
+// vault payload (message, services or credential key names) changes the
+// challenge the owner signs, so a payload can never be swapped after the
+// owner approved something else.
+func TestVaultPayloadChangesChallenge(t *testing.T) {
+	reqID, agentID, host, scope := "r1", "a1", "example.com", "read"
+	ttl := 300
+	nonce := "nonce-xyz"
+	base := ComputeChallenge(reqID, agentID, host, scope, ttl, nonce,
+		computeVaultPayloadDigest("deploy db", []string{"vault"}, []string{"DB_PASS"}))
+	if base == "" {
+		t.Fatal("empty base challenge")
+	}
+	if changed := ComputeChallenge(reqID, agentID, host, scope, ttl, nonce,
+		computeVaultPayloadDigest("deploy db", []string{"vault"}, []string{"DB_PASS", "NEW_KEY"})); changed == base {
+		t.Fatal("changing credential key names did not change the challenge")
+	}
+	if changed := ComputeChallenge(reqID, agentID, host, scope, ttl, nonce,
+		computeVaultPayloadDigest("deploy db (evil)", []string{"vault"}, []string{"DB_PASS"})); changed == base {
+		t.Fatal("changing the vault message did not change the challenge")
+	}
+	if changed := ComputeChallenge(reqID, agentID, host, scope, ttl, nonce,
+		computeVaultPayloadDigest("deploy db", []string{"evil"}, []string{"DB_PASS"})); changed == base {
+		t.Fatal("changing services did not change the challenge")
+	}
+	// Non-vault requests bind an empty digest: stable and distinct from any
+	// vault-bound challenge.
+	plain := ComputeChallenge(reqID, agentID, host, scope, ttl, nonce, "")
+	if plain == "" || plain == base {
+		t.Fatal("non-vault challenge invalid")
 	}
 }
 

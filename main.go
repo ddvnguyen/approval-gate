@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -39,6 +40,13 @@ type Request struct {
 	// Vault sync state (empty when the vault integration is off).
 	VaultProposalID string `json:"vaultProposalId,omitempty"`
 	VaultStatus     string `json:"vaultStatus,omitempty"`
+	// What the owner is being asked to grant: message, services and
+	// credential KEY NAMES (never values), plus a digest binding them into
+	// the challenge, so the owner signs knowing exactly what they approve.
+	VaultMessage       string   `json:"vaultMessage,omitempty"`
+	VaultServices      []string `json:"vaultServices,omitempty"`
+	VaultKeyNames      []string `json:"vaultKeyNames,omitempty"`
+	VaultPayloadDigest string   `json:"vaultPayloadDigest,omitempty"`
 }
 
 type waUser struct {
@@ -133,6 +141,7 @@ func main() {
 	regSess = make(map[string]*sessionEntry)
 	loginSess = make(map[string]*sessionEntry)
 	challengeSess = make(map[string]*sessionEntry)
+	go sweepExpiredVaultCreds()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/requests", handleRequests)
@@ -208,6 +217,10 @@ func migrate(db *sql.DB) error {
 		`ALTER TABLE credentials ADD COLUMN backup_state INTEGER DEFAULT 0`,
 		`ALTER TABLE requests ADD COLUMN vault_proposal_id TEXT`,
 		`ALTER TABLE requests ADD COLUMN vault_status TEXT`,
+		`ALTER TABLE requests ADD COLUMN vault_message TEXT`,
+		`ALTER TABLE requests ADD COLUMN vault_services TEXT`,
+		`ALTER TABLE requests ADD COLUMN vault_key_names TEXT`,
+		`ALTER TABLE requests ADD COLUMN vault_payload_digest TEXT`,
 	} {
 		db.Exec(alt)
 	}
@@ -223,11 +236,23 @@ func auditLog(fields map[string]any) {
 	fmt.Printf("{\"service\":\"approval-gate\",\"level\":\"info\",%s}\n", string(b[1:len(b)-1]))
 }
 
-// ComputeChallenge exported for tests.
-func ComputeChallenge(requestID, agentID, targetHost, scope string, ttl int, nonce string) string {
+// ComputeChallenge exported for tests. vaultPayloadDigest binds the vault
+// payload (message, services, credential key names) the owner is granting
+// into the challenge; empty for non-vault requests.
+func ComputeChallenge(requestID, agentID, targetHost, scope string, ttl int, nonce, vaultPayloadDigest string) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "%s|%s|%s|%s|%d|%s", requestID, agentID, targetHost, scope, ttl, nonce)
+	fmt.Fprintf(h, "%s|%s|%s|%s|%d|%s|%s", requestID, agentID, targetHost, scope, ttl, nonce, vaultPayloadDigest)
 	return base64.RawURLEncoding.EncodeToString(h.Sum(nil))
+}
+
+// computeVaultPayloadDigest hashes what the owner is granting — the vault
+// message, the services list and the credential KEY NAMES (never values) —
+// so the challenge binds them: changing any of them changes the challenge
+// the owner signs.
+func computeVaultPayloadDigest(message string, services, keyNames []string) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%s|%s|%s", message, strings.Join(services, ","), strings.Join(keyNames, ","))
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func authAgent(r *http.Request) bool {
@@ -389,19 +414,38 @@ func handleRequests(w http.ResponseWriter, r *http.Request) {
 				writeError(w, "vault credentials require a key", 400)
 				return
 			}
+			if c.Value == "" {
+				writeError(w, "vault credentials require a non-empty value", 400)
+				return
+			}
 		}
 	}
 	nonce := uuid.NewString()
 	id := uuid.NewString()
+	// Vault payload metadata (message, services, credential key names) and
+	// its digest are persisted so the owner UI can show what is being granted
+	// and the challenge can bind it. Key names only — never values.
+	var vaultMessage string
+	var vaultServices, vaultKeyNames []string
+	var vaultPayloadDigest string
+	if body.Vault != nil && vaultEnabled() {
+		vaultMessage = body.Vault.Message
+		vaultServices = body.Vault.Services
+		for _, c := range body.Vault.Credentials {
+			vaultKeyNames = append(vaultKeyNames, c.Key)
+		}
+		vaultPayloadDigest = computeVaultPayloadDigest(vaultMessage, vaultServices, vaultKeyNames)
+	}
 	req := &Request{
 		ID: id, AgentID: body.AgentID, TargetHost: body.TargetHost,
 		Scope: body.Scope, TTL: body.TTL, Nonce: nonce,
 		Status: "pending", CreatedAt: time.Now(),
 		ExpiresAt: time.Now().Add(time.Duration(body.TTL) * time.Second),
 	}
-	_, err := db.Exec(`INSERT INTO requests (id,agent_id,target_host,scope,ttl,nonce,status,created_at,expires_at,verified) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+	_, err := db.Exec(`INSERT INTO requests (id,agent_id,target_host,scope,ttl,nonce,status,created_at,expires_at,verified,vault_message,vault_services,vault_key_names,vault_payload_digest) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		id, body.AgentID, body.TargetHost, body.Scope, body.TTL, nonce, "pending",
-		req.CreatedAt.Format(time.RFC3339), req.ExpiresAt.Format(time.RFC3339), 0)
+		req.CreatedAt.Format(time.RFC3339), req.ExpiresAt.Format(time.RFC3339), 0,
+		vaultMessage, strings.Join(vaultServices, ","), strings.Join(vaultKeyNames, ","), vaultPayloadDigest)
 	if err != nil {
 		writeError(w, "db error", 500)
 		return
@@ -459,15 +503,23 @@ func handleRequestByID(w http.ResponseWriter, r *http.Request) {
 
 	var req Request
 	var createdStr, expiresStr string
-	err := db.QueryRow(`SELECT id,agent_id,target_host,scope,ttl,nonce,status,created_at,expires_at,verified,COALESCE(vault_proposal_id,''),COALESCE(vault_status,'') FROM requests WHERE id=?`, requestID).
+	var vaultServicesStr, vaultKeyNamesStr string
+	err := db.QueryRow(`SELECT id,agent_id,target_host,scope,ttl,nonce,status,created_at,expires_at,verified,COALESCE(vault_proposal_id,''),COALESCE(vault_status,''),COALESCE(vault_message,''),COALESCE(vault_services,''),COALESCE(vault_key_names,''),COALESCE(vault_payload_digest,'') FROM requests WHERE id=?`, requestID).
 		Scan(&req.ID, &req.AgentID, &req.TargetHost, &req.Scope, &req.TTL, &req.Nonce, &req.Status,
-			&createdStr, &expiresStr, &req.Verified, &req.VaultProposalID, &req.VaultStatus)
+			&createdStr, &expiresStr, &req.Verified, &req.VaultProposalID, &req.VaultStatus,
+			&req.VaultMessage, &vaultServicesStr, &vaultKeyNamesStr, &req.VaultPayloadDigest)
 	if err != nil {
 		writeError(w, "not found", 404)
 		return
 	}
 	req.CreatedAt, _ = time.Parse(time.RFC3339, createdStr)
 	req.ExpiresAt, _ = time.Parse(time.RFC3339, expiresStr)
+	if vaultServicesStr != "" {
+		req.VaultServices = strings.Split(vaultServicesStr, ",")
+	}
+	if vaultKeyNamesStr != "" {
+		req.VaultKeyNames = strings.Split(vaultKeyNamesStr, ",")
+	}
 
 	if r.Method == http.MethodGet && action == "" {
 		if !authOwner(r) {
@@ -548,7 +600,7 @@ func handleChallenge(w http.ResponseWriter, r *http.Request, req *Request) {
 		return
 	}
 	// item 1: build a WebAuthn assertion challenge bound to the request (payload hash)
-	challengeStr := ComputeChallenge(req.ID, req.AgentID, req.TargetHost, req.Scope, req.TTL, req.Nonce)
+	challengeStr := ComputeChallenge(req.ID, req.AgentID, req.TargetHost, req.Scope, req.TTL, req.Nonce, req.VaultPayloadDigest)
 	challengeBytes, _ := base64.RawURLEncoding.DecodeString(challengeStr)
 	// store challenge for the verify step
 	db.Exec(`DELETE FROM challenges WHERE request_id=?`, req.ID)
@@ -626,7 +678,7 @@ func verifyAndApprove(w http.ResponseWriter, r *http.Request, req *Request) bool
 		return false
 	}
 	// hash from the DB row: recompute expected challenge and compare
-	expectedChallenge := ComputeChallenge(req.ID, req.AgentID, req.TargetHost, req.Scope, req.TTL, req.Nonce)
+	expectedChallenge := ComputeChallenge(req.ID, req.AgentID, req.TargetHost, req.Scope, req.TTL, req.Nonce, req.VaultPayloadDigest)
 	if session.Challenge != expectedChallenge {
 		writeError(w, "challenge mismatch", 403)
 		return false
