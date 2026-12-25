@@ -7,6 +7,7 @@ Go + SQLite Approval Gate API + static PWA for passkey (WebAuthn) + Web Push app
 - `POST /api/requests` (per-agent bearer token) — create a request.
 - `POST /api/requests/:id/challenge` (Owner session) — payload-bound WebAuthn challenge.
 - `POST /api/requests/:id/verify` (Owner session) — verify assertion; marks approved.
+- `GET /api/requests/:id/status` (per-agent bearer + `X-Agent-ID`) — status + vault sync state for the requesting agent.
 - `POST /api/test-push` (Owner session) — send a test push.
 
 ## Challenge binding
@@ -23,6 +24,26 @@ Pinned image: `infisical/agent-vault@sha256:d09894c86c9b8df64ea37442ace9907dcdf8
 4. Reject: `POST /v1/admin/proposals/{id}/reject` body `{vault, reason}`.
 5. Token-based browser approval: `GET /approve/{id}?token=av_appr_...`.
 
+## Agent Vault integration (gate side)
+
+Optional: set `AGENT_VAULT_TOKEN` to enable; when unset, a `vault` object in a request body is ignored and the gate behaves exactly as before.
+
+| Env var | Default | Purpose |
+| --- | --- | --- |
+| `AGENT_VAULT_URL` | `https://vault.ddvnguyen.com` | vault base URL |
+| `AGENT_VAULT_TOKEN` | — (unset → integration off) | agent token for `POST /v1/proposals` |
+| `VAULT_HEADER_VALUE` | `default` | value of the `X-Vault` header |
+
+Flow:
+
+1. `POST /api/requests` accepts an optional `vault` object `{message, services[], credentials:[{key, value, description}]}`. The gate creates a matching vault proposal (only key/description travel in the proposal; values stay out of it) and the 201 response adds `vaultProposalId` and `vaultStatus:"pending"`. If the vault call or the row update fails, the request row is dropped and the API answers 502 — no orphan requests.
+2. On owner passkey approval (`/verify`) the gate applies the stored credential values headlessly through the vault admin API (bearer: `OWNER_SESSION_TOKEN`). `vaultStatus` becomes `approved`, or `error` when the apply fails — the local approval decision stands either way.
+3. Agents poll `GET /api/requests/:id/status` (`X-Agent-ID` must match the request's `agentId`) for `status` and `vaultStatus`.
+
+Credential values travel agent → gate → vault but are held in memory only (keyed by request ID), never written to SQLite and never logged. A gate restart loses them: stuck `vault_status='pending'` rows are swept to `'error'` at startup.
+
+Known limitations: all agents share one bearer token, so the `X-Agent-ID` check on the status endpoint is a convention, not strong authorization. There is no reject flow yet — proposals for requests that are never approved are left for the vault to expire on its own.
+
 ## Push payload
 
 Web Push payload is `<2 KB` (metadata + requestId only — never secrets or `av_appr_...` links).
@@ -37,6 +58,8 @@ Structured JSON (`request_id`, `agent_id`, `proposal_id`, `target_host`, `scope`
 AGENT_BEARER_TOKEN=... OWNER_SESSION_TOKEN=... RP_ID=approve.ddvnguyen.com \
   VAPID_PUBLIC_KEY=... VAPID_PRIVATE_KEY=... ./approval-gate
 ```
+
+Agent Vault integration is optional: set `AGENT_VAULT_TOKEN` (plus `AGENT_VAULT_URL` / `VAULT_HEADER_VALUE` when defaults differ) to enable it — see [Agent Vault integration (gate side)](#agent-vault-integration-gate-side).
 
 ## Tests
 

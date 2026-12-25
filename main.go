@@ -36,6 +36,9 @@ type Request struct {
 	CreatedAt  time.Time `json:"createdAt"`
 	ExpiresAt  time.Time `json:"expiresAt"`
 	Verified   bool      `json:"verified"`
+	// Vault sync state (empty when the vault integration is off).
+	VaultProposalID string `json:"vaultProposalId,omitempty"`
+	VaultStatus     string `json:"vaultStatus,omitempty"`
 }
 
 type waUser struct {
@@ -356,6 +359,18 @@ func handleRequests(w http.ResponseWriter, r *http.Request) {
 		TargetHost string `json:"targetHost"`
 		Scope      string `json:"scope"`
 		TTL        int    `json:"ttl"`
+		// Optional Agent Vault object: when present and the vault
+		// integration is configured, the gate creates a matching vault
+		// proposal for this request.
+		Vault *struct {
+			Message     string   `json:"message"`
+			Services    []string `json:"services"`
+			Credentials []struct {
+				Key         string `json:"key"`
+				Value       string `json:"value"`
+				Description string `json:"description"`
+			} `json:"credentials"`
+		} `json:"vault,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeError(w, "bad request", 400)
@@ -363,6 +378,18 @@ func handleRequests(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.TTL <= 0 {
 		body.TTL = 300
+	}
+	if body.Vault != nil && vaultEnabled() {
+		if len(body.Vault.Credentials) == 0 {
+			writeError(w, "vault object requires at least one credential", 400)
+			return
+		}
+		for _, c := range body.Vault.Credentials {
+			if c.Key == "" {
+				writeError(w, "vault credentials require a key", 400)
+				return
+			}
+		}
 	}
 	nonce := uuid.NewString()
 	id := uuid.NewString()
@@ -379,14 +406,42 @@ func handleRequests(w http.ResponseWriter, r *http.Request) {
 		writeError(w, "db error", 500)
 		return
 	}
+	var vaultProposalID string
+	if body.Vault != nil && vaultEnabled() {
+		entries := make([]vaultCred, 0, len(body.Vault.Credentials))
+		values := make(map[string]string, len(body.Vault.Credentials))
+		for _, c := range body.Vault.Credentials {
+			entries = append(entries, vaultCred{Key: c.Key, Description: c.Description, Action: "set"})
+			values[c.Key] = c.Value
+		}
+		prop, perr := newVaultClient().CreateProposal(context.Background(), vaultProposalRequest{
+			Message:     body.Vault.Message,
+			Services:    body.Vault.Services,
+			Credentials: entries,
+		})
+		if perr == nil {
+			_, perr = db.Exec(`UPDATE requests SET vault_proposal_id=?, vault_status='pending' WHERE id=?`, prop.ID, id)
+		}
+		if perr != nil {
+			dropRequestAndFail(w, id, body.AgentID, perr)
+			return
+		}
+		vaultProposalID = prop.ID
+		storeVaultCreds(id, values)
+	}
 	auditLog(map[string]any{
 		"request_id": id, "agent_id": body.AgentID, "target_host": body.TargetHost,
 		"scope": body.Scope, "ttl": body.TTL, "verified": false,
 		"timestamp": time.Now().UTC().Format(time.RFC3339),
 	})
 	go sendPushForRequest(id)
+	resp := map[string]any{"requestId": id}
+	if vaultProposalID != "" {
+		resp["vaultProposalId"] = vaultProposalID
+		resp["vaultStatus"] = "pending"
+	}
 	w.WriteHeader(201)
-	json.NewEncoder(w).Encode(map[string]string{"requestId": id})
+	json.NewEncoder(w).Encode(resp)
 }
 
 func handleRequestByID(w http.ResponseWriter, r *http.Request) {
@@ -404,9 +459,9 @@ func handleRequestByID(w http.ResponseWriter, r *http.Request) {
 
 	var req Request
 	var createdStr, expiresStr string
-	err := db.QueryRow(`SELECT id,agent_id,target_host,scope,ttl,nonce,status,created_at,expires_at,verified FROM requests WHERE id=?`, requestID).
+	err := db.QueryRow(`SELECT id,agent_id,target_host,scope,ttl,nonce,status,created_at,expires_at,verified,COALESCE(vault_proposal_id,''),COALESCE(vault_status,'') FROM requests WHERE id=?`, requestID).
 		Scan(&req.ID, &req.AgentID, &req.TargetHost, &req.Scope, &req.TTL, &req.Nonce, &req.Status,
-			&createdStr, &expiresStr, &req.Verified)
+			&createdStr, &expiresStr, &req.Verified, &req.VaultProposalID, &req.VaultStatus)
 	if err != nil {
 		writeError(w, "not found", 404)
 		return
@@ -428,9 +483,42 @@ func handleRequestByID(w http.ResponseWriter, r *http.Request) {
 		handleChallenge(w, r, &req)
 	case "verify":
 		handleVerify(w, r, &req)
+	case "status":
+		handleStatus(w, r, &req)
 	default:
 		writeError(w, "not found", 404)
 	}
+}
+
+// handleStatus serves GET /api/requests/:id/status for the requesting
+// agent: local approval status plus vault sync state. It never exposes
+// credential values, nonces or vault approval links.
+func handleStatus(w http.ResponseWriter, r *http.Request, req *Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, "method not allowed", 405)
+		return
+	}
+	if !authAgent(r) {
+		writeError(w, "unauthorized", 401)
+		return
+	}
+	// Soft ownership check: all agents share one bearer token, so the
+	// claimed agent id is the only ownership signal available.
+	if r.Header.Get("X-Agent-ID") != req.AgentID {
+		writeError(w, "forbidden", 403)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(struct {
+		RequestID   string    `json:"requestId"`
+		Status      string    `json:"status"`
+		VaultStatus string    `json:"vaultStatus,omitempty"`
+		CreatedAt   time.Time `json:"createdAt"`
+		ExpiresAt   time.Time `json:"expiresAt"`
+	}{
+		RequestID: req.ID, Status: req.Status, VaultStatus: req.VaultStatus,
+		CreatedAt: req.CreatedAt, ExpiresAt: req.ExpiresAt,
+	})
 }
 
 func handleChallenge(w http.ResponseWriter, r *http.Request, req *Request) {
@@ -590,7 +678,44 @@ func handleVerify(w http.ResponseWriter, r *http.Request, req *Request) {
 		"approved_by_device": "owner-passkey",
 		"timestamp":          time.Now().UTC().Format(time.RFC3339),
 	})
+	syncVaultApproval(req)
 	json.NewEncoder(w).Encode(map[string]string{"status": "approved"})
+}
+
+// syncVaultApproval applies the in-memory credential values to the Agent
+// Vault proposal after a local approval. It is best-effort: the local
+// approval decision stands either way, and the outcome is recorded in
+// vault_status so the agent can see it via the status endpoint. Credential
+// values and vault approval links never appear in logs.
+func syncVaultApproval(req *Request) {
+	if !vaultEnabled() || req.VaultProposalID == "" || req.VaultStatus == "approved" {
+		return
+	}
+	creds, ok := takeVaultCreds(req.ID)
+	if !ok {
+		// Values are lost (e.g. gate restart since proposal creation);
+		// the vault proposal is left to expire on its own side.
+		auditLog(map[string]any{"event": "vault-sync-error", "request_id": req.ID, "proposal_id": req.VaultProposalID, "error": "credential values unavailable", "timestamp": time.Now().UTC().Format(time.RFC3339)})
+		setVaultStatus(req.ID, "error")
+		return
+	}
+	if err := newVaultClient().ApproveProposal(context.Background(), req.VaultProposalID, creds); err != nil {
+		auditLog(map[string]any{"event": "vault-sync-error", "request_id": req.ID, "proposal_id": req.VaultProposalID, "error": err.Error(), "timestamp": time.Now().UTC().Format(time.RFC3339)})
+		setVaultStatus(req.ID, "error")
+		return
+	}
+	setVaultStatus(req.ID, "approved")
+	auditLog(map[string]any{"event": "vault-sync-applied", "request_id": req.ID, "proposal_id": req.VaultProposalID, "timestamp": time.Now().UTC().Format(time.RFC3339)})
+}
+
+// dropRequestAndFail removes the request row and reports 502 so a failed
+// vault proposal never leaves an approvable request behind.
+func dropRequestAndFail(w http.ResponseWriter, requestID, agentID string, cause error) {
+	if _, err := db.Exec(`DELETE FROM requests WHERE id=?`, requestID); err != nil {
+		log.Printf("vault: delete orphan request %s: %v", requestID, err)
+	}
+	auditLog(map[string]any{"event": "vault-proposal-error", "request_id": requestID, "agent_id": agentID, "error": cause.Error(), "timestamp": time.Now().UTC().Format(time.RFC3339)})
+	writeError(w, "vault proposal failed", 502)
 }
 
 func handlePushSubscribe(w http.ResponseWriter, r *http.Request) {
