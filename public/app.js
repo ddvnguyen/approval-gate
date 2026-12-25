@@ -201,7 +201,7 @@ async function fetchRequest(requestId) {
   if (!details) return;
   details.style.display = 'block';
   details.textContent =
-    `Request ${req.requestId}: ${req.agentId} -> ${req.targetHost} (${req.scope}); status: ${req.status}`;
+    `Request ${req.requestId}: ${req.agentId} -> ${req.targetHost} (${req.scope}), TTL ${req.ttl}s; status: ${req.status}`;
   if (req.status === 'pending' && !details.querySelector('button')) {
     const btn = document.createElement('button');
     btn.textContent = 'Approve';
@@ -251,12 +251,16 @@ document.addEventListener('DOMContentLoaded', () => {
     const btn = document.getElementById('register-passkey');
     if (btn) btn.style.display = 'block';
   }
-  const regBtn = document.getElementById('register-passkey');
-  if (regBtn) regBtn.addEventListener('click', () => startRegistration().catch((err) => setStatus('Registration failed: ' + err.message)));
-  const loginBtn = document.getElementById('login-passkey');
-  if (loginBtn) loginBtn.addEventListener('click', () => startLogin().catch((err) => setStatus('Login failed: ' + err.message)));
-  const pushBtn = document.getElementById('enable-push');
-  if (pushBtn) pushBtn.addEventListener('click', () => subscribePush().catch((err) => setStatus('Push subscription failed: ' + err.message)));
   const requestId = new URLSearchParams(window.location.search).get('request');
-  if (requestId) fetchRequest(requestId).catch((err) => setStatus('Request lookup failed: ' + err.message));
+  const bind = (id, label, action) => {
+    const btn = document.getElementById(id);
+    if (btn) btn.addEventListener('click', () => action().catch((err) => setStatus(label + ' failed: ' + err.message)));
+  };
+  bind('register-passkey', 'Registration', () => startRegistration().then(() => setStatus('Passkey registered.')));
+  bind('login-passkey', 'Login', () => startLogin().then(() => {
+    setStatus('Logged in.');
+    if (requestId) return fetchRequest(requestId);
+  }));
+  bind('enable-push', 'Push subscription', () => subscribePush().then(() => setStatus('Push enabled.')));
+  if (requestId) setStatus('Log in to view this request.');
 });
