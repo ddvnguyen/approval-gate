@@ -45,6 +45,8 @@ Credential values travel agent → gate → vault but are held in memory only (k
 
 Known limitations: all agents share one bearer token, so the `X-Agent-ID` check on the status endpoint is a convention, not strong authorization. There is no reject flow yet — proposals for requests that are never approved are left for the vault to expire on its own.
 
+Live-run note: `http://10.10.10.20:14321` is an internal endpoint reachable only from hosts on that network (e.g. `ctrl-ops`); agent sandboxes cannot reach it, so the end-to-end run (create proposal → passkey approve → proposal `applied`) must be executed from such a host. The lifetime of the `AGENT_VAULT_OWNER_TOKEN` owner session (`av_sess_…`) is unverified until checked against the live vault — rotate it before it expires.
+
 ## Push payload
 
 Web Push payload is `<2 KB` (metadata + requestId only — never secrets or `av_appr_...` links).
