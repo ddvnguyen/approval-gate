@@ -141,6 +141,11 @@ func main() {
 	mux.HandleFunc("/api/webauthn/login/begin", handleLoginBegin)
 	mux.HandleFunc("/api/webauthn/login/finish", handleLoginFinish)
 	mux.Handle("/public/", http.StripPrefix("/public/", http.FileServer(http.Dir("public"))))
+	// Service workers register from the root scope; serve sw.js at /sw.js as
+	// well so registration from the page succeeds.
+	mux.HandleFunc("/sw.js", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, "public/sw.js")
+	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		b, err := os.ReadFile("public/index.html")
 		if err != nil {
@@ -522,10 +527,14 @@ func handleVerify(w http.ResponseWriter, r *http.Request, req *Request) {
 		writeError(w, "request expired", 410)
 		return
 	}
-	// check challenge row (used/expiry) from DB
+	// check challenge row (used/expiry) from DB; fail closed on any read
+	// error (including a missing row) so an unusable challenge never approves
 	var challengeUsed int
 	var challengeExpires string
-	db.QueryRow(`SELECT used,expires_at FROM challenges WHERE request_id=?`, req.ID).Scan(&challengeUsed, &challengeExpires)
+	if err := db.QueryRow(`SELECT used,expires_at FROM challenges WHERE request_id=?`, req.ID).Scan(&challengeUsed, &challengeExpires); err != nil {
+		writeError(w, "internal error", 500)
+		return
+	}
 	if challengeUsed == 1 {
 		writeError(w, "challenge already used", 409)
 		return
@@ -710,7 +719,10 @@ func handleRegBegin(w http.ResponseWriter, r *http.Request) {
 	// After the first credential exists, a static owner token alone cannot enroll;
 	// require a passkey login session or a fresh bootstrap token.
 	var credCount int
-	db.QueryRow(`SELECT COUNT(*) FROM credentials`).Scan(&credCount)
+	if err := db.QueryRow(`SELECT COUNT(*) FROM credentials`).Scan(&credCount); err != nil {
+		writeError(w, "internal error", 500)
+		return
+	}
 	var allowed bool
 	if credCount > 0 {
 		allowed = authOwnerSession(r) || validBootstrap(r)
@@ -754,7 +766,10 @@ func handleRegFinish(w http.ResponseWriter, r *http.Request) {
 	// item 4: require owner auth or bootstrap token; after first credential,
 	// static owner token alone cannot enroll (needs passkey session/bootstrap).
 	var credCount int
-	db.QueryRow(`SELECT COUNT(*) FROM credentials`).Scan(&credCount)
+	if err := db.QueryRow(`SELECT COUNT(*) FROM credentials`).Scan(&credCount); err != nil {
+		writeError(w, "internal error", 500)
+		return
+	}
 	var allowed bool
 	if credCount > 0 {
 		allowed = authOwnerSession(r) || validBootstrap(r)
@@ -800,7 +815,11 @@ func handleRegFinish(w http.ResponseWriter, r *http.Request) {
 	isPasskeySession := authOwnerSession(r)
 	if !isPasskeySession {
 		var cnt int
-		tx.QueryRow(`SELECT COUNT(*) FROM credentials`).Scan(&cnt)
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM credentials`).Scan(&cnt); err != nil {
+			tx.Rollback()
+			writeError(w, "internal error", 500)
+			return
+		}
 		if cnt > 0 {
 			tx.Rollback()
 			writeError(w, "enrollment already complete", 403)
@@ -809,7 +828,12 @@ func handleRegFinish(w http.ResponseWriter, r *http.Request) {
 	}
 	if !authOwner(r) {
 		var bu string
-		tx.QueryRow(`SELECT value FROM meta WHERE key='bootstrap_used'`).Scan(&bu)
+		if err := tx.QueryRow(`SELECT value FROM meta WHERE key='bootstrap_used'`).Scan(&bu); err != nil && err != sql.ErrNoRows {
+			// A missing row simply means bootstrap has not been used. Log any
+			// other read failure and proceed with the default (unused) value,
+			// preserving the original semantics.
+			log.Printf("bootstrap_used lookup failed: %v", err)
+		}
 		if bu == "1" {
 			tx.Rollback()
 			writeError(w, "bootstrap already used", 403)
@@ -936,6 +960,13 @@ func validBootstrap(r *http.Request) bool {
 		return false
 	}
 	var v string
-	db.QueryRow(`SELECT value FROM meta WHERE key='bootstrap_used'`).Scan(&v)
+	if err := db.QueryRow(`SELECT value FROM meta WHERE key='bootstrap_used'`).Scan(&v); err != nil {
+		if err == sql.ErrNoRows {
+			// No row yet: bootstrap has not been used, so the token is valid.
+			return true
+		}
+		log.Printf("bootstrap_used lookup failed: %v", err)
+		return false
+	}
 	return v != "1"
 }

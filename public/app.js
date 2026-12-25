@@ -8,6 +8,7 @@ const API = {
   loginFinish: '/api/webauthn/login/finish',
   challenge: (requestId) => `/api/requests/${requestId}/challenge`,
   verify: (requestId) => `/api/requests/${requestId}/verify`,
+  request: (requestId) => `/api/requests/${requestId}`,
   pushSubscribe: '/api/push/subscribe',
 };
 
@@ -186,11 +187,42 @@ async function approveRequest(requestId) {
   return await resp.json();
 }
 
+function setStatus(msg) {
+  const el = document.getElementById('status');
+  if (el) el.textContent = msg;
+}
+
+async function fetchRequest(requestId) {
+  const headers = ownerSessionToken ? { 'X-Owner-Session': ownerSessionToken } : {};
+  const resp = await fetch(API.request(requestId), { headers });
+  if (!resp.ok) throw new Error('request lookup failed: ' + resp.status);
+  const req = await resp.json();
+  const details = document.getElementById('request-details');
+  if (!details) return;
+  details.style.display = 'block';
+  details.textContent =
+    `Request ${req.requestId}: ${req.agentId} -> ${req.targetHost} (${req.scope}); status: ${req.status}`;
+  if (req.status === 'pending' && !details.querySelector('button')) {
+    const btn = document.createElement('button');
+    btn.textContent = 'Approve';
+    btn.addEventListener('click', () => {
+      setStatus('Approving...');
+      approveRequest(req.requestId)
+        .then(() => { setStatus('Request approved.'); return fetchRequest(requestId); })
+        .catch((err) => setStatus('Approve failed: ' + err.message));
+    });
+    details.appendChild(document.createElement('br'));
+    details.appendChild(btn);
+  }
+}
+
 async function subscribePush() {
   if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
     throw new Error('Push not supported');
   }
-  const reg = await navigator.serviceWorker.register('/public/sw.js');
+  // The service worker is served at /sw.js (root scope); /public/sw.js 404s.
+  const reg = await navigator.serviceWorker.register('/sw.js');
+  await navigator.serviceWorker.ready;
   const vapidPublicKey = document.querySelector('meta[name="vapid-public-key"]')?.content;
   if (!vapidPublicKey) throw new Error('no VAPID public key');
 
@@ -219,4 +251,12 @@ document.addEventListener('DOMContentLoaded', () => {
     const btn = document.getElementById('register-passkey');
     if (btn) btn.style.display = 'block';
   }
+  const regBtn = document.getElementById('register-passkey');
+  if (regBtn) regBtn.addEventListener('click', () => startRegistration().catch((err) => setStatus('Registration failed: ' + err.message)));
+  const loginBtn = document.getElementById('login-passkey');
+  if (loginBtn) loginBtn.addEventListener('click', () => startLogin().catch((err) => setStatus('Login failed: ' + err.message)));
+  const pushBtn = document.getElementById('enable-push');
+  if (pushBtn) pushBtn.addEventListener('click', () => subscribePush().catch((err) => setStatus('Push subscription failed: ' + err.message)));
+  const requestId = new URLSearchParams(window.location.search).get('request');
+  if (requestId) fetchRequest(requestId).catch((err) => setStatus('Request lookup failed: ' + err.message));
 });

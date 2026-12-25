@@ -7,5 +7,6 @@ self.addEventListener('push', (event) => {
 });
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  event.waitUntil(clients.openWindow('/'));
+  const requestId = event.notification.data ? event.notification.data.requestId : '';
+  event.waitUntil(clients.openWindow(requestId ? '/?request=' + encodeURIComponent(requestId) : '/'));
 });
