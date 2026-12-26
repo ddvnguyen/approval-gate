@@ -5,12 +5,14 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -36,6 +38,19 @@ type Request struct {
 	CreatedAt  time.Time `json:"createdAt"`
 	ExpiresAt  time.Time `json:"expiresAt"`
 	Verified   bool      `json:"verified"`
+	// Vault sync state (empty when the vault integration is off).
+	// VaultProposalID is the Agent Vault proposal id; the vault API works
+	// with integer ids while the requests table stores it as TEXT, so
+	// encode/decode happens at the DB boundary.
+	VaultProposalID int64  `json:"vaultProposalId,omitempty"`
+	VaultStatus     string `json:"vaultStatus,omitempty"`
+	// What the owner is being asked to grant: message, services and
+	// credential KEY NAMES (never values), plus a digest binding them into
+	// the challenge, so the owner signs knowing exactly what they approve.
+	VaultMessage       string                `json:"vaultMessage,omitempty"`
+	VaultServices      []vaultServiceRequest `json:"vaultServices,omitempty"`
+	VaultKeyNames      []string              `json:"vaultKeyNames,omitempty"`
+	VaultPayloadDigest string                `json:"vaultPayloadDigest,omitempty"`
 }
 
 type waUser struct {
@@ -130,6 +145,7 @@ func main() {
 	regSess = make(map[string]*sessionEntry)
 	loginSess = make(map[string]*sessionEntry)
 	challengeSess = make(map[string]*sessionEntry)
+	go sweepExpiredVaultCreds()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/requests", handleRequests)
@@ -199,13 +215,23 @@ func migrate(db *sql.DB) error {
 			return err
 		}
 	}
-	// Migrate older schemas: add backup flags columns (ignore duplicate-column errors).
+	// Migrate older schemas: add vault/backup columns (ignore duplicate-column errors).
 	for _, alt := range []string{
 		`ALTER TABLE credentials ADD COLUMN backup_eligible INTEGER DEFAULT 0`,
 		`ALTER TABLE credentials ADD COLUMN backup_state INTEGER DEFAULT 0`,
+		`ALTER TABLE requests ADD COLUMN vault_proposal_id TEXT`,
+		`ALTER TABLE requests ADD COLUMN vault_status TEXT`,
+		`ALTER TABLE requests ADD COLUMN vault_message TEXT`,
+		`ALTER TABLE requests ADD COLUMN vault_services TEXT`,
+		`ALTER TABLE requests ADD COLUMN vault_key_names TEXT`,
+		`ALTER TABLE requests ADD COLUMN vault_payload_digest TEXT`,
 	} {
 		db.Exec(alt)
 	}
+	// Vault credential values are in-memory only; after a restart the values
+	// for still-pending proposals are gone, so mark them errored instead of
+	// leaving agents waiting on a sync that can no longer complete.
+	db.Exec(`UPDATE requests SET vault_status='error' WHERE vault_status='pending'`)
 	return nil
 }
 
@@ -214,11 +240,31 @@ func auditLog(fields map[string]any) {
 	fmt.Printf("{\"service\":\"approval-gate\",\"level\":\"info\",%s}\n", string(b[1:len(b)-1]))
 }
 
-// ComputeChallenge exported for tests.
-func ComputeChallenge(requestID, agentID, targetHost, scope string, ttl int, nonce string) string {
+// ComputeChallenge exported for tests. vaultPayloadDigest binds the vault
+// payload (message, services, credential key names) the owner is granting
+// into the challenge; empty for non-vault requests.
+func ComputeChallenge(requestID, agentID, targetHost, scope string, ttl int, nonce, vaultPayloadDigest string) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "%s|%s|%s|%s|%d|%s", requestID, agentID, targetHost, scope, ttl, nonce)
+	fmt.Fprintf(h, "%s|%s|%s|%s|%d|%s|%s", requestID, agentID, targetHost, scope, ttl, nonce, vaultPayloadDigest)
 	return base64.RawURLEncoding.EncodeToString(h.Sum(nil))
+}
+
+// computeVaultPayloadDigest hashes what the owner is granting — the vault
+// message, the services list and the credential KEY NAMES (never values) —
+// so the challenge binds them: changing any of them changes the challenge
+// the owner signs.
+func computeVaultPayloadDigest(message string, services []vaultServiceRequest, keyNames []string) string {
+	// Services are hashed as the same JSON objects the vault receives, so
+	// the digest covers exactly what was proposed. A marshal failure is a
+	// programming error (the struct carries no interfaces or funcs); fail
+	// closed with a marker rather than hashing nothing.
+	svcJSON, err := json.Marshal(services)
+	if err != nil {
+		svcJSON = []byte("marshal-error")
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "%s|%s|%s", message, string(svcJSON), strings.Join(keyNames, ","))
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func authAgent(r *http.Request) bool {
@@ -350,6 +396,18 @@ func handleRequests(w http.ResponseWriter, r *http.Request) {
 		TargetHost string `json:"targetHost"`
 		Scope      string `json:"scope"`
 		TTL        int    `json:"ttl"`
+		// Optional Agent Vault object: when present and the vault
+		// integration is configured, the gate creates a matching vault
+		// proposal for this request.
+		Vault *struct {
+			Message     string                `json:"message"`
+			Services    []vaultServiceRequest `json:"services"`
+			Credentials []struct {
+				Key         string `json:"key"`
+				Value       string `json:"value"`
+				Description string `json:"description"`
+			} `json:"credentials"`
+		} `json:"vault,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeError(w, "bad request", 400)
@@ -358,20 +416,88 @@ func handleRequests(w http.ResponseWriter, r *http.Request) {
 	if body.TTL <= 0 {
 		body.TTL = 300
 	}
+	if body.Vault != nil && vaultEnabled() {
+		if len(body.Vault.Credentials) == 0 {
+			writeError(w, "vault object requires at least one credential", 400)
+			return
+		}
+		for _, c := range body.Vault.Credentials {
+			if c.Key == "" {
+				writeError(w, "vault credentials require a key", 400)
+				return
+			}
+			if c.Value == "" {
+				writeError(w, "vault credentials require a non-empty value", 400)
+				return
+			}
+		}
+	}
 	nonce := uuid.NewString()
 	id := uuid.NewString()
+	// Vault payload metadata (message, services, credential key names) and
+	// its digest are persisted so the owner UI can show what is being granted
+	// and the challenge can bind it. Key names only — never values.
+	var vaultMessage string
+	var vaultServices []vaultServiceRequest
+	var vaultKeyNames []string
+	var vaultPayloadDigest string
+	if body.Vault != nil && vaultEnabled() {
+		vaultMessage = body.Vault.Message
+		vaultServices = body.Vault.Services
+		for _, c := range body.Vault.Credentials {
+			vaultKeyNames = append(vaultKeyNames, c.Key)
+		}
+		vaultPayloadDigest = computeVaultPayloadDigest(vaultMessage, vaultServices, vaultKeyNames)
+	}
+	// Services are objects (action/name/host/auth); the row stores their
+	// JSON so GET /api/requests/:id can show the owner exactly what was
+	// proposed. Key names stay a comma-joined list (they carry no secrets).
+	var servicesJSON string
+	if vaultServices != nil {
+		b, merr := json.Marshal(vaultServices)
+		if merr != nil {
+			writeError(w, "internal error", 500)
+			return
+		}
+		servicesJSON = string(b)
+	}
 	req := &Request{
 		ID: id, AgentID: body.AgentID, TargetHost: body.TargetHost,
 		Scope: body.Scope, TTL: body.TTL, Nonce: nonce,
 		Status: "pending", CreatedAt: time.Now(),
 		ExpiresAt: time.Now().Add(time.Duration(body.TTL) * time.Second),
 	}
-	_, err := db.Exec(`INSERT INTO requests (id,agent_id,target_host,scope,ttl,nonce,status,created_at,expires_at,verified) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+	_, err := db.Exec(`INSERT INTO requests (id,agent_id,target_host,scope,ttl,nonce,status,created_at,expires_at,verified,vault_message,vault_services,vault_key_names,vault_payload_digest) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		id, body.AgentID, body.TargetHost, body.Scope, body.TTL, nonce, "pending",
-		req.CreatedAt.Format(time.RFC3339), req.ExpiresAt.Format(time.RFC3339), 0)
+		req.CreatedAt.Format(time.RFC3339), req.ExpiresAt.Format(time.RFC3339), 0,
+		vaultMessage, servicesJSON, strings.Join(vaultKeyNames, ","), vaultPayloadDigest)
 	if err != nil {
 		writeError(w, "db error", 500)
 		return
+	}
+	var vaultProposalID int64
+	if body.Vault != nil && vaultEnabled() {
+		entries := make([]vaultCred, 0, len(body.Vault.Credentials))
+		values := make(map[string]string, len(body.Vault.Credentials))
+		for _, c := range body.Vault.Credentials {
+			entries = append(entries, vaultCred{Key: c.Key, Description: c.Description, Action: "set"})
+			values[c.Key] = c.Value
+		}
+		prop, perr := newVaultClient().CreateProposal(context.Background(), vaultProposalRequest{
+			Message:     body.Vault.Message,
+			Services:    body.Vault.Services,
+			Credentials: entries,
+		})
+		if perr == nil {
+			// The column is TEXT; store the proposal id in decimal form.
+			_, perr = db.Exec(`UPDATE requests SET vault_proposal_id=?, vault_status='pending' WHERE id=?`, strconv.FormatInt(prop.ID, 10), id)
+		}
+		if perr != nil {
+			dropRequestAndFail(w, id, body.AgentID, perr)
+			return
+		}
+		vaultProposalID = prop.ID
+		storeVaultCreds(id, values)
 	}
 	auditLog(map[string]any{
 		"request_id": id, "agent_id": body.AgentID, "target_host": body.TargetHost,
@@ -379,8 +505,13 @@ func handleRequests(w http.ResponseWriter, r *http.Request) {
 		"timestamp": time.Now().UTC().Format(time.RFC3339),
 	})
 	go sendPushForRequest(id)
+	resp := map[string]any{"requestId": id}
+	if vaultProposalID != 0 {
+		resp["vaultProposalId"] = vaultProposalID
+		resp["vaultStatus"] = "pending"
+	}
 	w.WriteHeader(201)
-	json.NewEncoder(w).Encode(map[string]string{"requestId": id})
+	json.NewEncoder(w).Encode(resp)
 }
 
 func handleRequestByID(w http.ResponseWriter, r *http.Request) {
@@ -398,15 +529,37 @@ func handleRequestByID(w http.ResponseWriter, r *http.Request) {
 
 	var req Request
 	var createdStr, expiresStr string
-	err := db.QueryRow(`SELECT id,agent_id,target_host,scope,ttl,nonce,status,created_at,expires_at,verified FROM requests WHERE id=?`, requestID).
+	var vaultProposalIDStr, vaultServicesStr, vaultKeyNamesStr string
+	err := db.QueryRow(`SELECT id,agent_id,target_host,scope,ttl,nonce,status,created_at,expires_at,verified,COALESCE(vault_proposal_id,''),COALESCE(vault_status,''),COALESCE(vault_message,''),COALESCE(vault_services,''),COALESCE(vault_key_names,''),COALESCE(vault_payload_digest,'') FROM requests WHERE id=?`, requestID).
 		Scan(&req.ID, &req.AgentID, &req.TargetHost, &req.Scope, &req.TTL, &req.Nonce, &req.Status,
-			&createdStr, &expiresStr, &req.Verified)
+			&createdStr, &expiresStr, &req.Verified, &vaultProposalIDStr, &req.VaultStatus,
+			&req.VaultMessage, &vaultServicesStr, &vaultKeyNamesStr, &req.VaultPayloadDigest)
 	if err != nil {
 		writeError(w, "not found", 404)
 		return
 	}
 	req.CreatedAt, _ = time.Parse(time.RFC3339, createdStr)
 	req.ExpiresAt, _ = time.Parse(time.RFC3339, expiresStr)
+	// vault_proposal_id is stored as TEXT; decode it back to the int64 the
+	// vault API works with. An unparseable value means a corrupted row:
+	// fail closed rather than serve a request with an unknown proposal id.
+	if vaultProposalIDStr != "" {
+		n, perr := strconv.ParseInt(vaultProposalIDStr, 10, 64)
+		if perr != nil {
+			writeError(w, "internal error", 500)
+			return
+		}
+		req.VaultProposalID = n
+	}
+	if vaultServicesStr != "" {
+		if uerr := json.Unmarshal([]byte(vaultServicesStr), &req.VaultServices); uerr != nil {
+			writeError(w, "internal error", 500)
+			return
+		}
+	}
+	if vaultKeyNamesStr != "" {
+		req.VaultKeyNames = strings.Split(vaultKeyNamesStr, ",")
+	}
 
 	if r.Method == http.MethodGet && action == "" {
 		if !authOwner(r) {
@@ -422,9 +575,42 @@ func handleRequestByID(w http.ResponseWriter, r *http.Request) {
 		handleChallenge(w, r, &req)
 	case "verify":
 		handleVerify(w, r, &req)
+	case "status":
+		handleStatus(w, r, &req)
 	default:
 		writeError(w, "not found", 404)
 	}
+}
+
+// handleStatus serves GET /api/requests/:id/status for the requesting
+// agent: local approval status plus vault sync state. It never exposes
+// credential values, nonces or vault approval links.
+func handleStatus(w http.ResponseWriter, r *http.Request, req *Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, "method not allowed", 405)
+		return
+	}
+	if !authAgent(r) {
+		writeError(w, "unauthorized", 401)
+		return
+	}
+	// Soft ownership check: all agents share one bearer token, so the
+	// claimed agent id is the only ownership signal available.
+	if r.Header.Get("X-Agent-ID") != req.AgentID {
+		writeError(w, "forbidden", 403)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(struct {
+		RequestID   string    `json:"requestId"`
+		Status      string    `json:"status"`
+		VaultStatus string    `json:"vaultStatus,omitempty"`
+		CreatedAt   time.Time `json:"createdAt"`
+		ExpiresAt   time.Time `json:"expiresAt"`
+	}{
+		RequestID: req.ID, Status: req.Status, VaultStatus: req.VaultStatus,
+		CreatedAt: req.CreatedAt, ExpiresAt: req.ExpiresAt,
+	})
 }
 
 func handleChallenge(w http.ResponseWriter, r *http.Request, req *Request) {
@@ -454,7 +640,7 @@ func handleChallenge(w http.ResponseWriter, r *http.Request, req *Request) {
 		return
 	}
 	// item 1: build a WebAuthn assertion challenge bound to the request (payload hash)
-	challengeStr := ComputeChallenge(req.ID, req.AgentID, req.TargetHost, req.Scope, req.TTL, req.Nonce)
+	challengeStr := ComputeChallenge(req.ID, req.AgentID, req.TargetHost, req.Scope, req.TTL, req.Nonce, req.VaultPayloadDigest)
 	challengeBytes, _ := base64.RawURLEncoding.DecodeString(challengeStr)
 	// store challenge for the verify step
 	db.Exec(`DELETE FROM challenges WHERE request_id=?`, req.ID)
@@ -489,43 +675,57 @@ func handleVerify(w http.ResponseWriter, r *http.Request, req *Request) {
 		writeError(w, "unauthorized", 401)
 		return
 	}
+	if !verifyAndApprove(w, r, req) {
+		return
+	}
+	// Vault approval sync runs after the approval mutex is released: it is a
+	// network call bounded by the vault client timeout and must not block
+	// other owner approvals. Best-effort; see syncVaultApproval.
+	syncVaultApproval(req)
+	json.NewEncoder(w).Encode(map[string]string{"status": "approved"})
+}
+
+// verifyAndApprove runs the locked verify-then-approve section under mu.
+// Every failure path writes the error response and returns false; true means
+// the request was approved and audited.
+func verifyAndApprove(w http.ResponseWriter, r *http.Request, req *Request) bool {
 	mu.Lock()
 	defer mu.Unlock()
 	if req.Status != "pending" {
 		writeError(w, "already verified", 409)
-		return
+		return false
 	}
 	// item 1: parse the WebAuthn assertion response
 	sessID := r.Header.Get("X-Session-ID")
 	if sessID == "" {
 		writeError(w, "missing session", 400)
-		return
+		return false
 	}
 	entry, ok := getSession(challengeSess, sessID)
 	if !ok {
 		writeError(w, "invalid or expired session", 400)
-		return
+		return false
 	}
 	session := entry.data
 	// bind approval to the request: reject session/request mismatches
 	if entry.requestID != req.ID {
 		writeError(w, "session does not match request", 403)
-		return
+		return false
 	}
 	user, err := getOwnerUser()
 	if err != nil {
 		writeError(w, "internal error", 500)
-		return
+		return false
 	}
 	// hash from the DB row: recompute expected challenge and compare
-	expectedChallenge := ComputeChallenge(req.ID, req.AgentID, req.TargetHost, req.Scope, req.TTL, req.Nonce)
+	expectedChallenge := ComputeChallenge(req.ID, req.AgentID, req.TargetHost, req.Scope, req.TTL, req.Nonce, req.VaultPayloadDigest)
 	if session.Challenge != expectedChallenge {
 		writeError(w, "challenge mismatch", 403)
-		return
+		return false
 	}
 	if time.Now().After(req.ExpiresAt) {
 		writeError(w, "request expired", 410)
-		return
+		return false
 	}
 	// check challenge row (used/expiry) from DB; fail closed on any read
 	// error (including a missing row) so an unusable challenge never approves
@@ -533,50 +733,50 @@ func handleVerify(w http.ResponseWriter, r *http.Request, req *Request) {
 	var challengeExpires string
 	if err := db.QueryRow(`SELECT used,expires_at FROM challenges WHERE request_id=?`, req.ID).Scan(&challengeUsed, &challengeExpires); err != nil {
 		writeError(w, "internal error", 500)
-		return
+		return false
 	}
 	if challengeUsed == 1 {
 		writeError(w, "challenge already used", 409)
-		return
+		return false
 	}
 	if ce, err := time.Parse(time.RFC3339, challengeExpires); err == nil && time.Now().After(ce) {
 		writeError(w, "challenge expired", 410)
-		return
+		return false
 	}
 	credential, err := wn.FinishLogin(user, *session, r)
 	if err != nil {
 		writeError(w, "assertion verification failed", 403)
-		return
+		return false
 	}
 	if credential.Authenticator.CloneWarning {
 		writeError(w, "cloned authenticator detected", 403)
-		return
+		return false
 	}
 	// atomic approval write
 	credID := base64.RawURLEncoding.EncodeToString(credential.ID)
 	tx, err := db.Begin()
 	if err != nil {
 		writeError(w, "internal error", 500)
-		return
+		return false
 	}
 	if _, err := tx.Exec(`UPDATE credentials SET sign_count=? WHERE credential_id=?`, credential.Authenticator.SignCount, credID); err != nil {
 		tx.Rollback()
 		writeError(w, "internal error", 500)
-		return
+		return false
 	}
 	if _, err := tx.Exec(`UPDATE challenges SET used=1 WHERE request_id=?`, req.ID); err != nil {
 		tx.Rollback()
 		writeError(w, "internal error", 500)
-		return
+		return false
 	}
 	if _, err := tx.Exec(`UPDATE requests SET status='approved',verified=1 WHERE id=?`, req.ID); err != nil {
 		tx.Rollback()
 		writeError(w, "internal error", 500)
-		return
+		return false
 	}
 	if err := tx.Commit(); err != nil {
 		writeError(w, "internal error", 500)
-		return
+		return false
 	}
 	auditLog(map[string]any{
 		"request_id": req.ID, "agent_id": req.AgentID, "target_host": req.TargetHost,
@@ -584,7 +784,43 @@ func handleVerify(w http.ResponseWriter, r *http.Request, req *Request) {
 		"approved_by_device": "owner-passkey",
 		"timestamp":          time.Now().UTC().Format(time.RFC3339),
 	})
-	json.NewEncoder(w).Encode(map[string]string{"status": "approved"})
+	return true
+}
+
+// syncVaultApproval applies the in-memory credential values to the Agent
+// Vault proposal after a local approval. It is best-effort: the local
+// approval decision stands either way, and the outcome is recorded in
+// vault_status so the agent can see it via the status endpoint. Credential
+// values and vault approval links never appear in logs.
+func syncVaultApproval(req *Request) {
+	if !vaultEnabled() || req.VaultProposalID == 0 || req.VaultStatus == "approved" {
+		return
+	}
+	creds, ok := takeVaultCreds(req.ID)
+	if !ok {
+		// Values are lost (e.g. gate restart since proposal creation);
+		// the vault proposal is left to expire on its own side.
+		auditLog(map[string]any{"event": "vault-sync-error", "request_id": req.ID, "proposal_id": req.VaultProposalID, "error": "credential values unavailable", "timestamp": time.Now().UTC().Format(time.RFC3339)})
+		setVaultStatus(req.ID, "error")
+		return
+	}
+	if err := newVaultClient().ApproveProposal(context.Background(), req.VaultProposalID, creds); err != nil {
+		auditLog(map[string]any{"event": "vault-sync-error", "request_id": req.ID, "proposal_id": req.VaultProposalID, "error": err.Error(), "timestamp": time.Now().UTC().Format(time.RFC3339)})
+		setVaultStatus(req.ID, "error")
+		return
+	}
+	setVaultStatus(req.ID, "approved")
+	auditLog(map[string]any{"event": "vault-sync-applied", "request_id": req.ID, "proposal_id": req.VaultProposalID, "timestamp": time.Now().UTC().Format(time.RFC3339)})
+}
+
+// dropRequestAndFail removes the request row and reports 502 so a failed
+// vault proposal never leaves an approvable request behind.
+func dropRequestAndFail(w http.ResponseWriter, requestID, agentID string, cause error) {
+	if _, err := db.Exec(`DELETE FROM requests WHERE id=?`, requestID); err != nil {
+		log.Printf("vault: delete orphan request %s: %v", requestID, err)
+	}
+	auditLog(map[string]any{"event": "vault-proposal-error", "request_id": requestID, "agent_id": agentID, "error": cause.Error(), "timestamp": time.Now().UTC().Format(time.RFC3339)})
+	writeError(w, "vault proposal failed", 502)
 }
 
 func handlePushSubscribe(w http.ResponseWriter, r *http.Request) {
