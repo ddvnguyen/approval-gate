@@ -12,13 +12,13 @@ Go + SQLite Approval Gate API + static PWA for passkey (WebAuthn) + Web Push app
 
 ## Challenge binding
 
-`base64url(SHA256(requestId | agentId | targetHost | scope | ttl | nonce | vaultPayloadDigest))`, `rpID: approve.ddvnguyen.com`, `userVerification: required`, single-use, 5-min expiry. `vaultPayloadDigest` is the hex SHA-256 of `vaultMessage | services | keyNames` for vault requests (empty for plain ones): editing the vault payload changes the challenge the owner signs.
+`base64url(SHA256(requestId | agentId | targetHost | scope | ttl | nonce | vaultPayloadDigest))`, `rpID: approve.ddvnguyen.com`, `userVerification: required`, single-use, 5-min expiry. `vaultPayloadDigest` is the hex SHA-256 of `message | json(services) | keyNames` for vault requests (services hashed as the same JSON objects the vault receives; keyNames comma-joined — key names only, never values; empty for plain ones): editing the vault payload changes the challenge the owner signs.
 
 ## Agent Vault (Infisical) verified endpoint contract
 
 Pinned image: `infisical/agent-vault@sha256:d09894c86c9b8df64ea37442ace9907dcdf82dabd2730b78b9e0c4c5e070e79a` (port 14321).
 
-1. Create proposal: `POST /v1/proposals` (agent session token + `X-Vault` header) body `{message, services[], credentials:[{key, description, action:"set"}]}` → `{id, status:"pending", approval_url:".../approve/{id}?token=av_appr_..."}`.
+1. Create proposal: `POST /v1/proposals` (agent session token + `X-Vault` header) body `{message, services:[{action, name, host, auth:{type, token}}], credentials:[{key, description, action:"set"}]}` → `{id, status:"pending", approval_url:".../approve/{id}?token=av_appr_..."}`. Services are objects, not strings; `auth.token` is a credential key reference (the name of a key supplied at approve time), never a literal secret, and the `set` action requires an auth block. `id` is a JSON integer.
 2. Get proposal: `GET /v1/proposals/{id}`.
 3. Approve (headless, owner session): `POST /v1/admin/proposals/{id}/approve` body `{vault, credentials:{KEY:"value"}}` → `{id, status:"applied"}`.
 4. Reject: `POST /v1/admin/proposals/{id}/reject` body `{vault, reason}`.
@@ -37,7 +37,7 @@ Optional: set `AGENT_VAULT_TOKEN` to enable; when unset, a `vault` object in a r
 
 Flow:
 
-1. `POST /api/requests` accepts an optional `vault` object `{message, services[], credentials:[{key, value, description}]}`. The gate creates a matching vault proposal (only key/description travel in the proposal; values stay out of it) and the 201 response adds `vaultProposalId` and `vaultStatus:"pending"`. If the vault call or the row update fails, the request row is dropped and the API answers 502 — no orphan requests.
+1. `POST /api/requests` accepts an optional `vault` object `{message, services:[{action, name, host, auth:{type, token}}], credentials:[{key, value, description}]}`. The gate creates a matching vault proposal (only key/description travel in the proposal; values stay out of it) and the 201 response adds `vaultProposalId` (JSON integer) and `vaultStatus:"pending"`. If the vault call or the row update fails, the request row is dropped and the API answers 502 — no orphan requests.
 2. On owner passkey approval (`/verify`) the gate applies the stored credential values headlessly through the vault admin API (bearer: `AGENT_VAULT_OWNER_TOKEN`). `vaultStatus` becomes `approved`, or `error` when the apply fails — the local approval decision stands either way.
 3. Agents poll `GET /api/requests/:id/status` (`X-Agent-ID` must match the request's `agentId`) for `status` and `vaultStatus`.
 

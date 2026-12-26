@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -38,15 +39,18 @@ type Request struct {
 	ExpiresAt  time.Time `json:"expiresAt"`
 	Verified   bool      `json:"verified"`
 	// Vault sync state (empty when the vault integration is off).
-	VaultProposalID string `json:"vaultProposalId,omitempty"`
+	// VaultProposalID is the Agent Vault proposal id; the vault API works
+	// with integer ids while the requests table stores it as TEXT, so
+	// encode/decode happens at the DB boundary.
+	VaultProposalID int64  `json:"vaultProposalId,omitempty"`
 	VaultStatus     string `json:"vaultStatus,omitempty"`
 	// What the owner is being asked to grant: message, services and
 	// credential KEY NAMES (never values), plus a digest binding them into
 	// the challenge, so the owner signs knowing exactly what they approve.
-	VaultMessage       string   `json:"vaultMessage,omitempty"`
-	VaultServices      []string `json:"vaultServices,omitempty"`
-	VaultKeyNames      []string `json:"vaultKeyNames,omitempty"`
-	VaultPayloadDigest string   `json:"vaultPayloadDigest,omitempty"`
+	VaultMessage       string                `json:"vaultMessage,omitempty"`
+	VaultServices      []vaultServiceRequest `json:"vaultServices,omitempty"`
+	VaultKeyNames      []string              `json:"vaultKeyNames,omitempty"`
+	VaultPayloadDigest string                `json:"vaultPayloadDigest,omitempty"`
 }
 
 type waUser struct {
@@ -249,9 +253,17 @@ func ComputeChallenge(requestID, agentID, targetHost, scope string, ttl int, non
 // message, the services list and the credential KEY NAMES (never values) —
 // so the challenge binds them: changing any of them changes the challenge
 // the owner signs.
-func computeVaultPayloadDigest(message string, services, keyNames []string) string {
+func computeVaultPayloadDigest(message string, services []vaultServiceRequest, keyNames []string) string {
+	// Services are hashed as the same JSON objects the vault receives, so
+	// the digest covers exactly what was proposed. A marshal failure is a
+	// programming error (the struct carries no interfaces or funcs); fail
+	// closed with a marker rather than hashing nothing.
+	svcJSON, err := json.Marshal(services)
+	if err != nil {
+		svcJSON = []byte("marshal-error")
+	}
 	h := sha256.New()
-	fmt.Fprintf(h, "%s|%s|%s", message, strings.Join(services, ","), strings.Join(keyNames, ","))
+	fmt.Fprintf(h, "%s|%s|%s", message, string(svcJSON), strings.Join(keyNames, ","))
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -388,8 +400,8 @@ func handleRequests(w http.ResponseWriter, r *http.Request) {
 		// integration is configured, the gate creates a matching vault
 		// proposal for this request.
 		Vault *struct {
-			Message     string   `json:"message"`
-			Services    []string `json:"services"`
+			Message     string                `json:"message"`
+			Services    []vaultServiceRequest `json:"services"`
 			Credentials []struct {
 				Key         string `json:"key"`
 				Value       string `json:"value"`
@@ -426,7 +438,8 @@ func handleRequests(w http.ResponseWriter, r *http.Request) {
 	// its digest are persisted so the owner UI can show what is being granted
 	// and the challenge can bind it. Key names only — never values.
 	var vaultMessage string
-	var vaultServices, vaultKeyNames []string
+	var vaultServices []vaultServiceRequest
+	var vaultKeyNames []string
 	var vaultPayloadDigest string
 	if body.Vault != nil && vaultEnabled() {
 		vaultMessage = body.Vault.Message
@@ -435,6 +448,18 @@ func handleRequests(w http.ResponseWriter, r *http.Request) {
 			vaultKeyNames = append(vaultKeyNames, c.Key)
 		}
 		vaultPayloadDigest = computeVaultPayloadDigest(vaultMessage, vaultServices, vaultKeyNames)
+	}
+	// Services are objects (action/name/host/auth); the row stores their
+	// JSON so GET /api/requests/:id can show the owner exactly what was
+	// proposed. Key names stay a comma-joined list (they carry no secrets).
+	var servicesJSON string
+	if vaultServices != nil {
+		b, merr := json.Marshal(vaultServices)
+		if merr != nil {
+			writeError(w, "internal error", 500)
+			return
+		}
+		servicesJSON = string(b)
 	}
 	req := &Request{
 		ID: id, AgentID: body.AgentID, TargetHost: body.TargetHost,
@@ -445,12 +470,12 @@ func handleRequests(w http.ResponseWriter, r *http.Request) {
 	_, err := db.Exec(`INSERT INTO requests (id,agent_id,target_host,scope,ttl,nonce,status,created_at,expires_at,verified,vault_message,vault_services,vault_key_names,vault_payload_digest) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		id, body.AgentID, body.TargetHost, body.Scope, body.TTL, nonce, "pending",
 		req.CreatedAt.Format(time.RFC3339), req.ExpiresAt.Format(time.RFC3339), 0,
-		vaultMessage, strings.Join(vaultServices, ","), strings.Join(vaultKeyNames, ","), vaultPayloadDigest)
+		vaultMessage, servicesJSON, strings.Join(vaultKeyNames, ","), vaultPayloadDigest)
 	if err != nil {
 		writeError(w, "db error", 500)
 		return
 	}
-	var vaultProposalID string
+	var vaultProposalID int64
 	if body.Vault != nil && vaultEnabled() {
 		entries := make([]vaultCred, 0, len(body.Vault.Credentials))
 		values := make(map[string]string, len(body.Vault.Credentials))
@@ -464,7 +489,8 @@ func handleRequests(w http.ResponseWriter, r *http.Request) {
 			Credentials: entries,
 		})
 		if perr == nil {
-			_, perr = db.Exec(`UPDATE requests SET vault_proposal_id=?, vault_status='pending' WHERE id=?`, prop.ID, id)
+			// The column is TEXT; store the proposal id in decimal form.
+			_, perr = db.Exec(`UPDATE requests SET vault_proposal_id=?, vault_status='pending' WHERE id=?`, strconv.FormatInt(prop.ID, 10), id)
 		}
 		if perr != nil {
 			dropRequestAndFail(w, id, body.AgentID, perr)
@@ -480,7 +506,7 @@ func handleRequests(w http.ResponseWriter, r *http.Request) {
 	})
 	go sendPushForRequest(id)
 	resp := map[string]any{"requestId": id}
-	if vaultProposalID != "" {
+	if vaultProposalID != 0 {
 		resp["vaultProposalId"] = vaultProposalID
 		resp["vaultStatus"] = "pending"
 	}
@@ -503,10 +529,10 @@ func handleRequestByID(w http.ResponseWriter, r *http.Request) {
 
 	var req Request
 	var createdStr, expiresStr string
-	var vaultServicesStr, vaultKeyNamesStr string
+	var vaultProposalIDStr, vaultServicesStr, vaultKeyNamesStr string
 	err := db.QueryRow(`SELECT id,agent_id,target_host,scope,ttl,nonce,status,created_at,expires_at,verified,COALESCE(vault_proposal_id,''),COALESCE(vault_status,''),COALESCE(vault_message,''),COALESCE(vault_services,''),COALESCE(vault_key_names,''),COALESCE(vault_payload_digest,'') FROM requests WHERE id=?`, requestID).
 		Scan(&req.ID, &req.AgentID, &req.TargetHost, &req.Scope, &req.TTL, &req.Nonce, &req.Status,
-			&createdStr, &expiresStr, &req.Verified, &req.VaultProposalID, &req.VaultStatus,
+			&createdStr, &expiresStr, &req.Verified, &vaultProposalIDStr, &req.VaultStatus,
 			&req.VaultMessage, &vaultServicesStr, &vaultKeyNamesStr, &req.VaultPayloadDigest)
 	if err != nil {
 		writeError(w, "not found", 404)
@@ -514,8 +540,22 @@ func handleRequestByID(w http.ResponseWriter, r *http.Request) {
 	}
 	req.CreatedAt, _ = time.Parse(time.RFC3339, createdStr)
 	req.ExpiresAt, _ = time.Parse(time.RFC3339, expiresStr)
+	// vault_proposal_id is stored as TEXT; decode it back to the int64 the
+	// vault API works with. An unparseable value means a corrupted row:
+	// fail closed rather than serve a request with an unknown proposal id.
+	if vaultProposalIDStr != "" {
+		n, perr := strconv.ParseInt(vaultProposalIDStr, 10, 64)
+		if perr != nil {
+			writeError(w, "internal error", 500)
+			return
+		}
+		req.VaultProposalID = n
+	}
 	if vaultServicesStr != "" {
-		req.VaultServices = strings.Split(vaultServicesStr, ",")
+		if uerr := json.Unmarshal([]byte(vaultServicesStr), &req.VaultServices); uerr != nil {
+			writeError(w, "internal error", 500)
+			return
+		}
 	}
 	if vaultKeyNamesStr != "" {
 		req.VaultKeyNames = strings.Split(vaultKeyNamesStr, ",")
@@ -753,7 +793,7 @@ func verifyAndApprove(w http.ResponseWriter, r *http.Request, req *Request) bool
 // vault_status so the agent can see it via the status endpoint. Credential
 // values and vault approval links never appear in logs.
 func syncVaultApproval(req *Request) {
-	if !vaultEnabled() || req.VaultProposalID == "" || req.VaultStatus == "approved" {
+	if !vaultEnabled() || req.VaultProposalID == 0 || req.VaultStatus == "approved" {
 		return
 	}
 	creds, ok := takeVaultCreds(req.ID)

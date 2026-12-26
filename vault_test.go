@@ -38,7 +38,7 @@ const (
 
 // vaultRequestBody is a standard approval request carrying a vault object.
 const vaultRequestBody = `{"agentId":"vault-agent","targetHost":"db.example.com","scope":"read","ttl":300,` +
-	`"vault":{"message":"give access","services":["postgres"],` +
+	`"vault":{"message":"give access","services":[{"action":"set","name":"postgres","host":"db.example.com","auth":{"type":"token","token":"db_password"}}],` +
 	`"credentials":[{"key":"db_password","value":"` + vaultSecret + `","description":"db password"}]}}`
 
 // ---------- mock vault server ----------
@@ -55,8 +55,8 @@ type vaultMock struct {
 	t             *testing.T
 	createStatus  int // 0 => 200
 	approveStatus int // 0 => 200
-	createID      string
-	createEmptyID bool // reply 200 with an empty proposal id
+	createID      int64
+	createEmptyID bool // reply 200 with a zero proposal id
 
 	mu     sync.Mutex
 	calls  []vaultMockCall
@@ -64,7 +64,7 @@ type vaultMock struct {
 }
 
 func newVaultMock(t *testing.T) *vaultMock {
-	m := &vaultMock{t: t, createID: "prop-mock-1"}
+	m := &vaultMock{t: t, createID: 42}
 	m.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		m.mu.Lock()
@@ -82,7 +82,7 @@ func newVaultMock(t *testing.T) *vaultMock {
 			}
 			id := m.createID
 			if m.createEmptyID {
-				id = ""
+				id = 0
 			}
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]any{
@@ -262,7 +262,7 @@ func approveViaPasskey(t *testing.T, rid string, key *ecdsa.PrivateKey, cid []by
 
 func TestVaultProposalCreation(t *testing.T) {
 	m := newVaultMock(t)
-	m.createID = "prop-abc-123"
+	m.createID = 123
 	configureVault(t, m)
 
 	w := postAgentRequest(t, vaultRequestBody)
@@ -271,14 +271,14 @@ func TestVaultProposalCreation(t *testing.T) {
 	}
 	var resp struct {
 		RequestID       string `json:"requestId"`
-		VaultProposalID string `json:"vaultProposalId"`
+		VaultProposalID int64  `json:"vaultProposalId"`
 		VaultStatus     string `json:"vaultStatus"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if resp.VaultProposalID != "prop-abc-123" {
-		t.Errorf("vaultProposalId = %q, want prop-abc-123", resp.VaultProposalID)
+	if resp.VaultProposalID != 123 {
+		t.Errorf("vaultProposalId = %d, want 123", resp.VaultProposalID)
 	}
 	if resp.VaultStatus != "pending" {
 		t.Errorf("vaultStatus = %q, want pending", resp.VaultStatus)
@@ -297,7 +297,7 @@ func TestVaultProposalCreation(t *testing.T) {
 
 	// DB state.
 	status, _, proposalID, vaultStatus := requestVaultRow(t, rid)
-	if status != "pending" || proposalID != "prop-abc-123" || vaultStatus != "pending" {
+	if status != "pending" || proposalID != "123" || vaultStatus != "pending" {
 		t.Errorf("db row: status=%q proposalID=%q vaultStatus=%q", status, proposalID, vaultStatus)
 	}
 
@@ -327,8 +327,8 @@ func TestVaultProposalCreation(t *testing.T) {
 		t.Errorf("proposal-create body leaked the value: %s", c.Body)
 	}
 	var pr struct {
-		Message     string `json:"message"`
-		Services    []string
+		Message     string                `json:"message"`
+		Services    []vaultServiceRequest `json:"services"`
 		Credentials []struct {
 			Key         string
 			Description string
@@ -338,7 +338,9 @@ func TestVaultProposalCreation(t *testing.T) {
 	if err := json.Unmarshal([]byte(c.Body), &pr); err != nil {
 		t.Fatalf("decode create body: %v (%s)", err, c.Body)
 	}
-	if pr.Message != "give access" || len(pr.Services) != 1 || pr.Services[0] != "postgres" {
+	if pr.Message != "give access" || len(pr.Services) != 1 ||
+		pr.Services[0].Action != "set" || pr.Services[0].Name != "postgres" ||
+		pr.Services[0].Host != "db.example.com" || pr.Services[0].Auth.Token != "db_password" {
 		t.Errorf("create body message/services wrong: %s", c.Body)
 	}
 	if len(pr.Credentials) != 1 || pr.Credentials[0].Key != "db_password" ||
@@ -412,7 +414,7 @@ func TestVaultProposalCreationFailure(t *testing.T) {
 
 func TestSyncVaultApprovalSuccess(t *testing.T) {
 	m := newVaultMock(t)
-	m.createID = "prop-sync-1"
+	m.createID = 101
 	configureVault(t, m)
 	key, cid := enrollOwnerPasskey(t)
 
@@ -440,8 +442,8 @@ func TestSyncVaultApprovalSuccess(t *testing.T) {
 	if status != "approved" || verified != 1 {
 		t.Errorf("local approval: status=%q verified=%d", status, verified)
 	}
-	if proposalID != "prop-sync-1" || vaultStatus != "approved" {
-		t.Errorf("vault sync: proposalID=%q vaultStatus=%q, want prop-sync-1/approved", proposalID, vaultStatus)
+	if proposalID != "101" || vaultStatus != "approved" {
+		t.Errorf("vault sync: proposalID=%q vaultStatus=%q, want 101/approved", proposalID, vaultStatus)
 	}
 
 	// The admin approve call carried owner bearer, the vault header, and the
@@ -451,7 +453,7 @@ func TestSyncVaultApprovalSuccess(t *testing.T) {
 		t.Fatalf("vault calls = %d, want 2 (%+v)", len(calls), calls)
 	}
 	ac := calls[1]
-	if ac.Method != http.MethodPost || ac.Path != "/v1/admin/proposals/prop-sync-1/approve" {
+	if ac.Method != http.MethodPost || ac.Path != "/v1/admin/proposals/101/approve" {
 		t.Errorf("approve call = %s %s", ac.Method, ac.Path)
 	}
 	if ac.Auth != "Bearer "+mockVaultOwnerToken {
@@ -482,7 +484,7 @@ func TestSyncVaultApprovalSuccess(t *testing.T) {
 
 func TestSyncVaultApprovalError(t *testing.T) {
 	m := newVaultMock(t)
-	m.createID = "prop-sync-err"
+	m.createID = 102
 	m.approveStatus = http.StatusInternalServerError
 	configureVault(t, m)
 	key, cid := enrollOwnerPasskey(t)
@@ -523,14 +525,14 @@ func TestSyncVaultApprovalError(t *testing.T) {
 	if len(calls) != 2 {
 		t.Fatalf("vault calls = %d, want 2", len(calls))
 	}
-	if calls[1].Path != "/v1/admin/proposals/prop-sync-err/approve" || calls[1].Auth != "Bearer "+mockVaultOwnerToken {
+	if calls[1].Path != "/v1/admin/proposals/102/approve" || calls[1].Auth != "Bearer "+mockVaultOwnerToken {
 		t.Errorf("approve call = %+v", calls[1])
 	}
 }
 
 func TestStatusEndpoint(t *testing.T) {
 	m := newVaultMock(t)
-	m.createID = "prop-status-1"
+	m.createID = 103
 	configureVault(t, m)
 
 	w := postAgentRequest(t, vaultRequestBody)

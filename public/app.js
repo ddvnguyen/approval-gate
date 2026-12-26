@@ -206,7 +206,10 @@ async function fetchRequest(requestId) {
   // message, services and credential KEY NAMES (never the values).
   const vaultBits = [];
   if (req.vaultMessage) vaultBits.push(`Vault message: ${req.vaultMessage}`);
-  if (req.vaultServices && req.vaultServices.length) vaultBits.push(`Services: ${req.vaultServices.join(', ')}`);
+  // Services are objects {action, name, host, auth{type, token}}; show the
+  // owner what they are granting: "set vault @ db.internal". Never render
+  // auth.token — it is a key reference, not display material.
+  if (req.vaultServices && req.vaultServices.length) vaultBits.push(`Services: ${req.vaultServices.map((s) => `${s.action} ${s.name}${s.host ? ' @ ' + s.host : ''}`).join(', ')}`);
   if (req.vaultKeyNames && req.vaultKeyNames.length) vaultBits.push(`Credential keys: ${req.vaultKeyNames.join(', ')}`);
   if (req.vaultPayloadDigest) vaultBits.push(`Payload digest: ${req.vaultPayloadDigest}`);
   if (vaultBits.length) {

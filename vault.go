@@ -48,10 +48,29 @@ type vaultCred struct {
 	Action      string `json:"action"`
 }
 
+// vaultServiceAuth is the auth block of a service entry. The token is a
+// credential key reference (the name of a key supplied at approve time),
+// never a literal secret value.
+type vaultServiceAuth struct {
+	Type  string `json:"type"`
+	Token string `json:"token"`
+}
+
+// vaultServiceRequest is one entry of the services array in a proposal
+// create body. Per the vault contract services are objects, not strings:
+// {action, name, host, auth{type, token}}, and the set action requires
+// an auth block.
+type vaultServiceRequest struct {
+	Action string           `json:"action"`
+	Name   string           `json:"name"`
+	Host   string           `json:"host"`
+	Auth   vaultServiceAuth `json:"auth"`
+}
+
 type vaultProposalRequest struct {
-	Message     string      `json:"message"`
-	Services    []string    `json:"services"`
-	Credentials []vaultCred `json:"credentials"`
+	Message     string                `json:"message"`
+	Services    []vaultServiceRequest `json:"services"`
+	Credentials []vaultCred           `json:"credentials"`
 }
 
 // vaultProposalResponse is the subset of the create-proposal reply the gate
@@ -59,7 +78,7 @@ type vaultProposalRequest struct {
 // token that must never leak into gate responses or logs (the owner
 // approves through the existing passkey flow instead).
 type vaultProposalResponse struct {
-	ID     string `json:"id"`
+	ID     int64  `json:"id"`
 	Status string `json:"status"`
 }
 
@@ -123,13 +142,14 @@ func (c *vaultClient) do(ctx context.Context, method, path, bearer string, body,
 	return nil
 }
 
-// adminPath builds an admin API path for a proposal ID, refusing IDs that
-// would escape the intended path segment.
-func adminPath(proposalID, action string) (string, error) {
-	if proposalID == "" || strings.ContainsAny(proposalID, "/?# \t") {
+// adminPath builds an admin API path for a proposal ID. The ID is a JSON
+// integer from the vault, so formatting it with %d can never escape the
+// path segment; non-positive IDs are refused.
+func adminPath(proposalID int64, action string) (string, error) {
+	if proposalID <= 0 {
 		return "", fmt.Errorf("vault: invalid proposal id")
 	}
-	return "/v1/admin/proposals/" + proposalID + "/" + action, nil
+	return fmt.Sprintf("/v1/admin/proposals/%d/%s", proposalID, action), nil
 }
 
 // CreateProposal POSTs /v1/proposals with the agent vault token.
@@ -138,8 +158,8 @@ func (c *vaultClient) CreateProposal(ctx context.Context, pr vaultProposalReques
 	if err := c.do(ctx, http.MethodPost, "/v1/proposals", c.token, pr, &out); err != nil {
 		return nil, err
 	}
-	if out.ID == "" {
-		return nil, fmt.Errorf("vault: create proposal returned empty id")
+	if out.ID <= 0 {
+		return nil, fmt.Errorf("vault: create proposal returned non-positive id")
 	}
 	return &out, nil
 }
@@ -148,7 +168,7 @@ func (c *vaultClient) CreateProposal(ctx context.Context, pr vaultProposalReques
 // The bearer is the dedicated vault owner token (AGENT_VAULT_OWNER_TOKEN) —
 // NOT the gate's OWNER_SESSION_TOKEN, which only authenticates the gate's
 // own owner endpoints; vault is the configured X-Vault value.
-func (c *vaultClient) ApproveProposal(ctx context.Context, proposalID string, creds map[string]string) error {
+func (c *vaultClient) ApproveProposal(ctx context.Context, proposalID int64, creds map[string]string) error {
 	if agentVaultOwnerToken == "" {
 		return fmt.Errorf("vault: AGENT_VAULT_OWNER_TOKEN is not set; cannot approve proposals")
 	}
@@ -162,7 +182,7 @@ func (c *vaultClient) ApproveProposal(ctx context.Context, proposalID string, cr
 // RejectProposal is implemented per the vault contract but not wired into
 // the gate: approval requests have no reject/deny flow yet, so proposals
 // for unapproved requests are left for the vault to expire on its own side.
-func (c *vaultClient) RejectProposal(ctx context.Context, proposalID, reason string) error {
+func (c *vaultClient) RejectProposal(ctx context.Context, proposalID int64, reason string) error {
 	if agentVaultOwnerToken == "" {
 		return fmt.Errorf("vault: AGENT_VAULT_OWNER_TOKEN is not set; cannot reject proposals")
 	}

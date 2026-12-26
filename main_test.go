@@ -77,21 +77,24 @@ func TestVaultPayloadChangesChallenge(t *testing.T) {
 	reqID, agentID, host, scope := "r1", "a1", "example.com", "read"
 	ttl := 300
 	nonce := "nonce-xyz"
+	svc := func(name string) []vaultServiceRequest {
+		return []vaultServiceRequest{{Action: "set", Name: name, Host: "db.internal", Auth: vaultServiceAuth{Type: "token", Token: "DB_PASS"}}}
+	}
 	base := ComputeChallenge(reqID, agentID, host, scope, ttl, nonce,
-		computeVaultPayloadDigest("deploy db", []string{"vault"}, []string{"DB_PASS"}))
+		computeVaultPayloadDigest("deploy db", svc("vault"), []string{"DB_PASS"}))
 	if base == "" {
 		t.Fatal("empty base challenge")
 	}
 	if changed := ComputeChallenge(reqID, agentID, host, scope, ttl, nonce,
-		computeVaultPayloadDigest("deploy db", []string{"vault"}, []string{"DB_PASS", "NEW_KEY"})); changed == base {
+		computeVaultPayloadDigest("deploy db", svc("vault"), []string{"DB_PASS", "NEW_KEY"})); changed == base {
 		t.Fatal("changing credential key names did not change the challenge")
 	}
 	if changed := ComputeChallenge(reqID, agentID, host, scope, ttl, nonce,
-		computeVaultPayloadDigest("deploy db (evil)", []string{"vault"}, []string{"DB_PASS"})); changed == base {
+		computeVaultPayloadDigest("deploy db (evil)", svc("vault"), []string{"DB_PASS"})); changed == base {
 		t.Fatal("changing the vault message did not change the challenge")
 	}
 	if changed := ComputeChallenge(reqID, agentID, host, scope, ttl, nonce,
-		computeVaultPayloadDigest("deploy db", []string{"evil"}, []string{"DB_PASS"})); changed == base {
+		computeVaultPayloadDigest("deploy db", svc("evil"), []string{"DB_PASS"})); changed == base {
 		t.Fatal("changing services did not change the challenge")
 	}
 	// Non-vault requests bind an empty digest: stable and distinct from any
